@@ -1,8 +1,8 @@
 # ha-smart-irrigation
 
-**Waters your garden only when it actually needs it — not on a dumb timer.** You set the rules; it
-decides when to run and for how long. It works with **OpenSprinkler, Rain Bird, Zigbee valves, ESPHome
-relays, or plain switches**, because the smart part is kept separate from the hardware.
+**Waters your garden only when it actually needs it, rather than on a fixed timer.** You set the rules;
+it decides when to run and for how long. It works with **OpenSprinkler, Rain Bird, Zigbee valves,
+ESPHome relays, or plain switches**, because the decision-making is kept separate from the hardware.
 
 In plain terms, it can:
 
@@ -15,8 +15,8 @@ In plain terms, it can:
 - **Or keep it simple** — plain fixed schedules or "every N days," if that's all you want — with a
   built-in guarantee that two modes can never accidentally double-water.
 
-Under the hood it's a **decision layer**: it works out *when and how* to water, then hands the actual
-"open the valves" job to a small **adapter**, so the same brain runs on any controller.
+Under the hood it is a **decision layer**: it determines *when and how* to water, then hands the actual
+"open the valves" task to a small **adapter**, so the same decision logic runs on any controller.
 
 Everything here is shared humbly, in the hope it saves someone else the many seasons of tuning it took
 us. It builds ON TOP of excellent community work — the [`nielsfaber/scheduler-component`](https://github.com/nielsfaber/scheduler-component)

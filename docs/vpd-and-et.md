@@ -1,11 +1,11 @@
 # VPD — the "how thirsty is the air" number (and how to calculate it)
 
-> **The short version:** VPD is just a simple measure of **how fast water evaporates right now** — how
-> "thirsty" the air is. Warm and dry = high (things dry fast); cool and damp = low (things dry slowly).
-> That's genuinely all you need to know to use this repo. You don't own a VPD sensor — you **calculate**
-> one from a temperature and a humidity reading (there's a copy-paste file for that: jump to
-> [how to make a VPD sensor](#how-to-make-a-vpd-sensor)). The rest of this page is the "why," for anyone
-> curious.
+> **The short version:** VPD is a simple measure of **how fast water evaporates right now** — how
+> "thirsty" the air is. Warm and dry means high (things dry quickly); cool and damp means low (things dry
+> slowly). That is all you need to know to use this repo. You do not own a VPD sensor — you **calculate**
+> one from a temperature and a humidity reading (there is a copy-paste file for that: see
+> [how to make a VPD sensor](#how-to-make-a-vpd-sensor)). The remainder of this page explains the "why,"
+> for those interested.
 
 The demand advisor in this repo decides whether your garden needs water partly from **VPD** (its full
 name is *vapor-pressure deficit*, but the plain idea above is all that matters). This page explains what
