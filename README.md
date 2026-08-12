@@ -15,6 +15,13 @@ In plain terms, it can:
 - **Or keep it simple** — plain fixed schedules or "every N days," if that's all you want — with a
   built-in guarantee that two modes can never accidentally double-water.
 
+What sets this apart from a typical home setup: **none of it runs on a fixed timer.** Every watering
+decision comes from real measurements — your own soil-moisture sensors, plus a live weather reading of
+how fast things are drying out — and it even learns how quickly *your* particular soil dries, so it can
+anticipate the next watering. Watering on a schedule is common; letting the soil's actual condition and
+the current weather make the call, and adapt on their own through the seasons, is not. That
+responsiveness is the whole point of it.
+
 Under the hood it is a **decision layer**: it determines *when and how* to water, then hands the actual
 "open the valves" task to a small **adapter**, so the same decision logic runs on any controller.
 
@@ -30,10 +37,13 @@ communities. 🙏
 > theirs.
 
 > **It is not perfect, it is free, and you use it at your own risk.** Given away under the
-> [MIT license](LICENSE) with **no warranty**. It doesn't fix any underlying hardware quirks — it works
-> *around* them — but it runs reliably in daily use. Irrigation moves water and costs money: **test
-> every part with the water physically off first**, and you are responsible for safe operation. Expect
-> to adapt it to your own controller, sensors, and yard rather than dropping it in untouched.
+> [MIT license](LICENSE) with **no warranty**. To be clear, it is *my own config layer* that is
+> imperfect and still evolving — not your controller or its integration. Where it accommodates a
+> real-world quirk (for example, an older controller that occasionally benefits from a power-cycle),
+> that is just working with reality, not a criticism of anyone's hardware. It runs reliably in daily
+> use. Irrigation moves water and costs money: **test every part with the water physically off first**,
+> and you are responsible for safe operation. Expect to adapt it to your own controller, sensors, and
+> yard rather than dropping it in untouched.
 
 ---
 
@@ -136,8 +146,9 @@ experience with that hardware, not a knock on it.
 Issues and PRs welcome — especially adapters for other controllers (Rain Bird, B-hyve, Zigbee valves,
 ESPHome) and reports from other soil-sensor setups.
 
-Provided as-is under the [MIT license](LICENSE), **use entirely at your own risk.** It is imperfect and
-works *around* hardware quirks rather than fixing them. Irrigation uses water and electricity and can
+Provided as-is under the [MIT license](LICENSE), **use entirely at your own risk.** This config layer is
+imperfect and still evolving (the controller and its integration are not the issue). Irrigation uses
+water and electricity and can
 flood or run dry if misconfigured — **test with the water shut off first**, start with short durations,
 and watch the first few real cycles. Nothing here overrides the safety guidance from your controller's
 manufacturer or integration maintainers.
