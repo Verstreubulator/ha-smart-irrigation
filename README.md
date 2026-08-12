@@ -1,9 +1,22 @@
 # ha-smart-irrigation
 
-A system-agnostic **smart irrigation decision layer** for Home Assistant: it decides *when* and *how*
-to water — by fixed schedule, by interval, anchored to sunrise, or on real soil-moisture and
-weather/evapotranspiration demand — and hands the actual "open the valves" job to a small **adapter**
-so it works with **OpenSprinkler, Rain Bird, Zigbee valves, ESPHome relays, or plain switches**.
+**Waters your garden only when it actually needs it — not on a dumb timer.** You set the rules; it
+decides when to run and for how long. It works with **OpenSprinkler, Rain Bird, Zigbee valves, ESPHome
+relays, or plain switches**, because the smart part is kept separate from the hardware.
+
+In plain terms, it can:
+
+- **Water on demand** — run only when your soil-moisture sensors say the ground is genuinely dry, and
+  even *learn how fast your soil dries* so it can predict the next watering.
+- **Water at the best moment** — finish right at sunrise (cool, so less is lost to evaporation), and
+  shift with the season on its own — no reprogramming as the days change.
+- **Skip when it's pointless** — hold off after rain, and read the weather to judge how thirsty the
+  plants really are today.
+- **Or keep it simple** — plain fixed schedules or "every N days," if that's all you want — with a
+  built-in guarantee that two modes can never accidentally double-water.
+
+Under the hood it's a **decision layer**: it works out *when and how* to water, then hands the actual
+"open the valves" job to a small **adapter**, so the same brain runs on any controller.
 
 Everything here is shared humbly, in the hope it saves someone else the many seasons of tuning it took
 us. It builds ON TOP of excellent community work — the [`nielsfaber/scheduler-component`](https://github.com/nielsfaber/scheduler-component)
@@ -58,7 +71,7 @@ Everything past the base is an optional layer — add any, all, or none.
 |---|---|---|---|
 | **Smart mode** | [`packages/irrigation_smart_mode.yaml`](packages/irrigation_smart_mode.yaml) | Waters on real **soil-moisture demand** (driest sensor governs), with arm→track→cancel→run hysteresis, **and a drying-rate learner** that learns how fast your soil dries and predicts the next watering | Base + your soil sensors |
 | **Sunrise mode** | [`packages/irrigation_sunrise_mode.yaml`](packages/irrigation_sunrise_mode.yaml) | Watering that **finishes *at* sunrise** (coolest, lowest-evaporation moment) and drifts with the season automatically; plus a combo "sunrise + evening" mode | Base |
-| **Demand advisor** | [`packages/irrigation_demand_advisor.yaml`](packages/irrigation_demand_advisor.yaml) | A VPD/weather **water-demand** readout (Water AM+PM / Sunrise only / Hold) from vapor-pressure deficit + temperature + humidity + rain | A VPD sensor (see below) |
+| **Demand advisor** | [`packages/irrigation_demand_advisor.yaml`](packages/irrigation_demand_advisor.yaml) | A plain-English *"should I water today, and how much?"* readout (Water AM+PM / Sunrise only / Hold) based on how thirsty the weather is — it reads temperature, humidity, rain, and a simple "how fast things dry" measure (VPD — see below) | A VPD sensor (see below) |
 | **Situation + history** | [`packages/irrigation_situation.yaml`](packages/irrigation_situation.yaml) | A glanceable "what's happening now" hero, a measured-runtime completion report, and a stuck-proof per-zone run log | Base |
 | **Controller reboot** | [`packages/irrigation_controller_reboot.yaml`](packages/irrigation_controller_reboot.yaml) | *(OpenSprinkler 3.x only)* a scheduled smart-plug power-cycle to work around the ESP8266 controller freezing ~once a day — guarded so it never cuts power mid-run | A smart plug on the controller |
 | *Prerequisite for the advisor* | [`examples/vpd_sensor.yaml`](examples/vpd_sensor.yaml) | A drop-in template sensor that **calculates VPD** from temperature + humidity (VPD isn't a sensor you own — you compute it) | A temp + humidity sensor |

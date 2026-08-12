@@ -1,9 +1,15 @@
-# VPD and evapotranspiration — the "how thirsty is the air" number
+# VPD — the "how thirsty is the air" number (and how to calculate it)
 
-The demand advisor in this repo decides whether your garden needs water partly from **VPD** (vapor-
-pressure deficit). VPD isn't a sensor you own — you **calculate** it from temperature and humidity. This
-doc explains what it is, why it's a good proxy for how much water your plants are losing, and how to make
-the sensor.
+> **The short version:** VPD is just a simple measure of **how fast water evaporates right now** — how
+> "thirsty" the air is. Warm and dry = high (things dry fast); cool and damp = low (things dry slowly).
+> That's genuinely all you need to know to use this repo. You don't own a VPD sensor — you **calculate**
+> one from a temperature and a humidity reading (there's a copy-paste file for that: jump to
+> [how to make a VPD sensor](#how-to-make-a-vpd-sensor)). The rest of this page is the "why," for anyone
+> curious.
+
+The demand advisor in this repo decides whether your garden needs water partly from **VPD** (its full
+name is *vapor-pressure deficit*, but the plain idea above is all that matters). This page explains what
+it is, why it's a good stand-in for how much water your plants are losing, and how to make the sensor.
 
 ## The problem with a fixed watering clock
 
