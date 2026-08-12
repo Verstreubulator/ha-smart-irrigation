@@ -1,0 +1,324 @@
+# =============================================================================
+# Irrigation — SUNRISE MODE  (lawn program only)
+# =============================================================================
+# WHAT THIS IS
+#   The "Sunrise" scheduling layer for the LAWN program. Instead of watering at
+#   a fixed clock time, it makes the lawn cycle *finish AT sunrise* — it works
+#   backwards from the day's sunrise and starts the cycle early enough that the
+#   last zone shuts off right around first light. Watering into the cool, still,
+#   low-evaporation pre-dawn air puts more of the water into the soil and less
+#   into the sky, and because it anchors to the sun the start time drifts with
+#   the season automatically — no re-programming in spring and fall.
+#
+#   Two related modes live here (both selected on `input_select.lawn_schedule_mode`,
+#   which the base decision layer / adapter defines):
+#     • "Sunrise"            — one pre-sunrise cycle on the chosen weekdays.
+#     • "Sunrise + Schedule" — the same pre-sunrise cycle PLUS a second, evening
+#                              cycle at `input_datetime.lawn_evening_time`
+#                              (default 17:00), on the SAME weekdays. Use this on
+#                              hot, thirsty stretches when one soak won't carry
+#                              the lawn through the afternoon.
+#
+#   This is LAWN ONLY on purpose. Drip programs want deep, infrequent watering
+#   and don't care about dew/evaporation the way turf does, so the dripper mode
+#   list has no Sunrise option.
+#
+# ---------------------------------------------------------------------------
+# DEPENDS ON  (this package does NOT actuate anything itself)
+#   • An ADAPTER that provides the actuation hook and gates:
+#       - script.run_lawn_cycle            (runs the lawn program's zones; it
+#         MUST self-enforce the two gates — abort if switch.irrigation_enabled
+#         is off, abort if binary_sensor.irrigation_rain_delay is on. This
+#         package trusts the script to re-gate, so a rain delay still suppresses
+#         even a manually-forced run.)
+#       - switch.irrigation_enabled        (master on/off)
+#       - binary_sensor.irrigation_rain_delay
+#     Install exactly ONE adapter (OpenSprinkler, Rain Bird, Zigbee valves,
+#     ESPHome relays, generic switches …). See docs/adapters.md.
+#   • The MODE selector `input_select.lawn_schedule_mode`, defined by the base
+#     decision layer, whose options include "Sunrise" and "Sunrise + Schedule".
+#   • `sun.sun` (the built-in Sun integration — enabled by default) for
+#     `next_rising`.
+#
+# INSTALL
+#   1. Copy this file into  config/packages/  (you must have
+#        homeassistant:
+#          packages: !include_dir_named packages
+#      in configuration.yaml).
+#   2. Install your adapter and the base decision layer first.
+#   3. Restart Home Assistant (new input_* helpers + automations need a restart;
+#      a plain reload won't create the helpers).
+#   4. Set `input_number.lawn_total_cycle_minutes` to your real lawn cycle length
+#      (see "TOTAL CYCLE LENGTH" below), pick your weekdays, and — with the water
+#      still OFF — confirm the cycle *would* start at the right time before you
+#      arm it for real.
+#
+# WHAT TO EDIT
+#   • `input_number.lawn_total_cycle_minutes` — the sum of your lawn zone
+#     run-times (minutes). Ships at 0 (safe: nothing meaningful can water until
+#     you set it — and the adapter's own gate blocks watering regardless).
+#   • The 7 weekday toggles `input_boolean.lawn_sunrise_mon`..`_sun`.
+#   • `input_datetime.lawn_evening_time` if you use the combo mode.
+#
+# SHIPS SAFE
+#   Total cycle length defaults to 0 and the adapter's master switch defaults to
+#   OFF, so dropping this in changes nothing until you deliberately configure it.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# INPUT HELPERS
+# -----------------------------------------------------------------------------
+input_boolean:
+  # Sunrise-mode day-of-week toggles (LAWN ONLY). When lawn_schedule_mode is
+  # 'Sunrise' or 'Sunrise + Schedule', the lawn cycle runs on each weekday whose
+  # toggle is ON. Indexed by Python now().weekday() (Mon=0 .. Sun=6) in the
+  # lawn_sunrise_watering automation below. No restore needed.
+  lawn_sunrise_mon:
+    name: Lawn Sunrise — Monday
+    icon: mdi:weather-sunset-up
+  lawn_sunrise_tue:
+    name: Lawn Sunrise — Tuesday
+    icon: mdi:weather-sunset-up
+  lawn_sunrise_wed:
+    name: Lawn Sunrise — Wednesday
+    icon: mdi:weather-sunset-up
+  lawn_sunrise_thu:
+    name: Lawn Sunrise — Thursday
+    icon: mdi:weather-sunset-up
+  lawn_sunrise_fri:
+    name: Lawn Sunrise — Friday
+    icon: mdi:weather-sunset-up
+  lawn_sunrise_sat:
+    name: Lawn Sunrise — Saturday
+    icon: mdi:weather-sunset-up
+  lawn_sunrise_sun:
+    name: Lawn Sunrise — Sunday
+    icon: mdi:weather-sunset-up
+
+input_number:
+  # ---------------------------------------------------------------------------
+  # TOTAL CYCLE LENGTH — how far before sunrise to start
+  # ---------------------------------------------------------------------------
+  # The whole "finish at sunrise" trick needs one number: how many minutes the
+  # full lawn cycle takes, start to finish. The automation starts the cycle at
+  #     sunrise − lawn_total_cycle_minutes.
+  #
+  # TWO WAYS to supply it — pick one:
+  #
+  #  (A) The simple, portable way (shipped default): set this slider by hand to
+  #      the SUM of your lawn zone run-times. If your lawn program is
+  #      6 min + 6 + 8 + 6 + 10 + 8, set it to 44. If you change your zone
+  #      run-times, update this to match. Add a minute or two of slack if your
+  #      controller inserts a delay between stations.
+  #
+  #  (B) The automatic way (if your adapter exposes per-zone duration helpers):
+  #      you can compute the total from those helpers instead of maintaining this
+  #      slider, so it always tracks your real durations. See the COMMENTED-OUT
+  #      template block at the bottom of this file — uncomment it, list your
+  #      adapter's duration entities, and the automation will prefer that sensor.
+  #
+  # Ships at 0 (safe): with 0, "start" equals sunrise and the adapter's master
+  # gate still blocks any actual watering until you configure everything.
+  lawn_total_cycle_minutes:
+    name: Lawn Total Cycle Minutes
+    min: 0
+    max: 240
+    step: 1
+    unit_of_measurement: min
+    icon: mdi:timer-outline
+    # initial intentionally omitted so a value you set survives restarts.
+
+input_datetime:
+  # Sunrise-mode "already watered today" guard. Stamped to now() each time the
+  # lawn_sunrise_watering automation fires; the automation's date-guard condition
+  # compares this date against today so the per-minute trigger only fires ONCE
+  # per day. `initial` omitted so it survives restarts — no double-fire if HA
+  # restarts inside the morning watering window.
+  lawn_sunrise_last_run:
+    name: Lawn Sunrise Last Run
+    has_date: true
+    has_time: true
+
+  # Combo "Sunrise + Schedule" mode — the evening (second) watering time. Time
+  # only; the lawn_evening_watering automation triggers at this clock time on the
+  # same selected weekdays as the sunrise run. Default 17:00 (5 PM). Restore-safe.
+  lawn_evening_time:
+    name: Lawn Evening Watering Time
+    has_date: false
+    has_time: true
+    initial: "17:00:00"
+
+# -----------------------------------------------------------------------------
+# NEXT-RUN SENSOR — read by irrigation_modes.yaml's sensor.lawn_next_run
+# -----------------------------------------------------------------------------
+# Publishes the next Sunrise START time (finish-at-sunrise = sunrise minus the
+# total cycle length) for the next selected weekday, looking ahead 0-7 days.
+# Future days approximate sunrise as next_rising's time-of-day (drifts ~1 min/day,
+# good enough for a next-run readout). Returns a friendly string, or a helpful
+# placeholder when no days are selected / the cycle length isn't set yet.
+template:
+  - sensor:
+      - name: "Lawn Sunrise Next Run"
+        unique_id: lawn_sunrise_next_run
+        icon: mdi:weather-sunset-up
+        state: >
+          {% set total = states('input_number.lawn_total_cycle_minutes') | float(0) %}
+          {% set base = state_attr('sun.sun','next_rising') %}
+          {% if not base %}
+            unknown
+          {% elif total <= 0 %}
+            Set the total cycle length
+          {% else %}
+            {% set base = as_datetime(base) | as_local %}
+            {% set days = ['mon','tue','wed','thu','fri','sat','sun'] %}
+            {% set ns = namespace(out='No days selected') %}
+            {% for d in range(0, 8) %}
+              {% set day = base + timedelta(days=d) %}
+              {% set dow = days[day.weekday()] %}
+              {% set start = day - timedelta(minutes=total) %}
+              {% if ns.out == 'No days selected'
+                    and is_state('input_boolean.lawn_sunrise_' ~ dow, 'on')
+                    and start > now() %}
+                {% set ns.out = start.strftime('%a %b %-d, %-I:%M %p') %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.out }}
+          {% endif %}
+
+# -----------------------------------------------------------------------------
+# AUTOMATIONS
+# -----------------------------------------------------------------------------
+automation:
+  # ===========================================================================
+  # SUNRISE SCHEDULING  (LAWN ONLY — finish the cycle at sunrise)
+  # ===========================================================================
+  # When input_select.lawn_schedule_mode is 'Sunrise' (or 'Sunrise + Schedule'),
+  # the lawn cycle runs on each weekday whose lawn_sunrise_<dow> toggle is ON,
+  # starting early enough that it FINISHES at sunrise:
+  #
+  #   start = next_rising − lawn_total_cycle_minutes
+  #
+  # WHY a per-minute time_pattern (not a sun trigger with an offset): the offset
+  # is dynamic (it depends on your cycle length) AND sunrise drifts daily, so a
+  # static sun-offset trigger can't express it. A cheap once-a-minute check that
+  # short-circuits on the mode condition the rest of the day is the simplest
+  # thing that reliably works.
+  #
+  # WINDOW / NO DOUBLE-FIRE: before today's sunrise, state_attr('sun.sun',
+  # 'next_rising') IS today's sunrise, so "start" is this morning and the
+  # now() >= start condition opens the window. After sunrise, next_rising rolls
+  # to tomorrow, "start" jumps ~24h ahead, and the window closes on its own. The
+  # lawn_sunrise_last_run date-guard ensures it fires only once per day (and
+  # survives a restart inside the window).
+  #
+  # If you set a large inter-station delay on your controller, add that slack to
+  # lawn_total_cycle_minutes (or to the optional duration-sum sensor) so the
+  # finish still lands near sunrise.
+  - id: lawn_sunrise_watering
+    alias: Lawn — Sunrise Watering
+    description: Starts the lawn cycle early enough to finish at sunrise, on the selected weekdays, when Lawn Schedule Mode is Sunrise (or Sunrise + Schedule).
+    triggers:
+      - trigger: time_pattern
+        minutes: "*"
+    conditions:
+      # Fires in both Sunrise and the combo Sunrise + Schedule mode.
+      - condition: template
+        value_template: >-
+          {{ states('input_select.lawn_schedule_mode') in ['Sunrise', 'Sunrise + Schedule'] }}
+      # Today's weekday toggle is ON (Mon=0 .. Sun=6).
+      - condition: template
+        value_template: >-
+          {% set dows = ['lawn_sunrise_mon','lawn_sunrise_tue','lawn_sunrise_wed',
+                         'lawn_sunrise_thu','lawn_sunrise_fri','lawn_sunrise_sat',
+                         'lawn_sunrise_sun'] %}
+          {{ is_state('input_boolean.' ~ dows[now().weekday()], 'on') }}
+      # Hasn't already run today (date-guard).
+      - condition: template
+        value_template: >-
+          {% set lr = states('input_datetime.lawn_sunrise_last_run') %}
+          {{ lr in ['unknown','unavailable','none',''] or as_datetime(lr).date() != now().date() }}
+      # now() has reached the computed start (sunrise − total cycle length).
+      # The total comes from the optional lawn_total_cycle_length_minutes sensor
+      # if you defined it (option B), otherwise from the slider (option A).
+      - condition: template
+        value_template: >-
+          {% set nr = state_attr('sun.sun','next_rising') %}
+          {% if nr is none %}false
+          {% else %}
+            {% set total_min = states('sensor.lawn_total_cycle_length_minutes') | float(
+                                 states('input_number.lawn_total_cycle_minutes') | float(0)) %}
+            {{ as_timestamp(now()) >= (as_timestamp(nr) - total_min * 60) }}
+          {% endif %}
+    actions:
+      # The adapter's script re-checks switch.irrigation_enabled and
+      # binary_sensor.irrigation_rain_delay before it opens a valve.
+      - action: script.run_lawn_cycle
+        data: {}
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.lawn_sunrise_last_run
+        data: { datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}" }
+    mode: single
+
+  # ---------------------------------------------------------------------------
+  # Combo "Sunrise + Schedule" — the EVENING (second) lawn watering
+  # ---------------------------------------------------------------------------
+  # The companion to lawn_sunrise_watering for the combo mode. At the chosen
+  # evening time (input_datetime.lawn_evening_time), on the SAME selected
+  # weekdays as the sunrise run, fire a second full lawn cycle. Only active in
+  # 'Sunrise + Schedule' mode (in plain 'Sunrise' mode there's just the morning
+  # run).
+  #
+  # Uses a direct time trigger on the helper, so it fires exactly once at that
+  # clock time — no per-minute scan or date-guard needed. run_lawn_cycle re-gates
+  # master-enabled + rain-delay, so a rain delay still suppresses it.
+  #
+  # DON'T DOUBLE UP: if you also run some *other* evening top-up automation
+  # (e.g. an optional hot-day supplemental cycle), pick ONE evening source. The
+  # combo mode waters unconditionally on the selected evenings; a conditional
+  # top-up may fire on top of it and over-water. Leave one of them off.
+  - id: lawn_evening_watering
+    alias: Lawn — Evening Watering (combo mode)
+    description: Second daily lawn cycle at the chosen evening time, on the selected weekdays, when Lawn Schedule Mode is Sunrise + Schedule.
+    triggers:
+      - trigger: time
+        at: input_datetime.lawn_evening_time
+    conditions:
+      - condition: state
+        entity_id: input_select.lawn_schedule_mode
+        state: Sunrise + Schedule
+      # Same weekday toggles as the sunrise run (Mon=0 .. Sun=6).
+      - condition: template
+        value_template: >-
+          {% set dows = ['lawn_sunrise_mon','lawn_sunrise_tue','lawn_sunrise_wed',
+                         'lawn_sunrise_thu','lawn_sunrise_fri','lawn_sunrise_sat',
+                         'lawn_sunrise_sun'] %}
+          {{ is_state('input_boolean.' ~ dows[now().weekday()], 'on') }}
+    actions:
+      - action: script.run_lawn_cycle
+        data: {}
+    mode: single
+
+# =============================================================================
+# OPTIONAL (Option B) — auto-compute the total cycle length from the adapter's
+# per-zone duration helpers, so you don't maintain the slider by hand.
+# -----------------------------------------------------------------------------
+# If your adapter exposes an input_number per lawn zone (e.g. a run-time slider
+# for each station), uncomment the block below and REPLACE the placeholder
+# entity_ids with your real duration helpers. The sunrise automation already
+# prefers sensor.lawn_total_cycle_length_minutes when it exists and falls back
+# to the input_number.lawn_total_cycle_minutes slider when it doesn't — so once
+# this sensor is defined you can ignore the slider entirely.
+#
+# template:
+#   - sensor:
+#       - name: "Lawn Total Cycle Length Minutes"
+#         unique_id: lawn_total_cycle_length_minutes
+#         unit_of_measurement: min
+#         state_class: measurement
+#         icon: mdi:timer-outline
+#         state: >-
+#           {{ states('input_number.YOUR_LAWN_ZONE_1_DURATION') | float(0)
+#            + states('input_number.YOUR_LAWN_ZONE_2_DURATION') | float(0)
+#            + states('input_number.YOUR_LAWN_ZONE_3_DURATION') | float(0) }}
+# =============================================================================

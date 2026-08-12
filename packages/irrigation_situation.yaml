@@ -1,0 +1,345 @@
+# =============================================================================
+# irrigation_situation.yaml — glanceable STATUS/HERO + COMPLETION REPORT + RUN LOG
+# =============================================================================
+# This is the "at-a-glance status + history" layer of the ha-smart-irrigation
+# decision stack. It does not water anything itself and it never talks to a
+# specific controller — it only READS the adapter's contract entities and turns
+# them into (1) one plain-English hero sentence, (2) a friendly summary when a
+# program finishes, and (3) an optional stuck-proof per-zone run log.
+#
+# With gratitude. This layer was extracted from a real OpenSprinkler install
+# and genericized so any controller can use it. It builds on top of the work of
+# the Home Assistant community, the vinteo/hass-opensprinkler integration
+# maintainers (our reference controller), and the nielsfaber/scheduler-component
+# maintainers. It was genericized and documented with the help of Claude and
+# Anthropic. Thank you, all of you.
+#
+# Given away freely under the MIT license. It is NOT perfect and comes with NO
+# warranty. In our daily use it works well and reliably, but irrigation moves
+# water and costs money — YOU are responsible for testing it (run with the water
+# physically off first) and for safe operation. In our setup this has been solid;
+# yours may differ, and you may need to adjust.
+#
+# -----------------------------------------------------------------------------
+# WHAT THIS FILE PROVIDES
+#   sensor.watering_situation          — trigger-based hero: headline + detail
+#   automation: irrigation_completion_report
+#                                       — friendly notification ~30s after a
+#                                         program finishes; stamps last-run helpers
+#   (OPTIONAL, template) run-log pattern for ONE example zone you copy per zone:
+#     binary_sensor.example_zone_watering        (stuck-proof mirror)
+#     sensor.example_zone_watering_today         (history_stats hours)
+#     sensor.example_zone_watering_minutes_today (× 60, "min")
+#
+# -----------------------------------------------------------------------------
+# DEPENDS ON
+#   • An ADAPTER (you install exactly one — see adapters/) that provides:
+#       - switch.irrigation_enabled                 (ON = system on)
+#       - binary_sensor.irrigation_rain_delay       (ON = rain skip / delay)
+#       - binary_sensor.irrigation_any_zone_running (ON = a valve is energized)
+#       - input_text.irrigation_active_plan         (set to the program key, e.g.
+#         "lawn" or "dripper", by run_lawn_cycle / run_dripper_cycle; cleared here)
+#       - input_datetime.irrigation_lawn_start /
+#         input_datetime.irrigation_dripper_start   (stamped = now() at cycle start)
+#   • The MODES package (packages/*next_run*) for, IF PRESENT:
+#       - sensor.lawn_next_run / sensor.dripper_next_run
+#       - input_select.lawn_schedule_mode / input_select.dripper_schedule_mode
+#     All of these degrade gracefully — the hero shows safe defaults if absent.
+#
+# INSTALL
+#   1. Make sure your adapter is installed and its contract entities exist.
+#   2. Drop this file in config/packages/ (needs `homeassistant: packages:` set up).
+#   3. Reload YAML (Developer Tools → YAML → "Template entities" and "Automations")
+#      or restart Home Assistant.
+#   4. The run-log block at the bottom is COMMENTED OUT by default. To use it,
+#      copy the example-zone block once per real zone and edit the two names.
+#
+# WHAT TO EDIT
+#   • Nothing is required for the hero or the completion report — they read only
+#     generic contract entities.
+#   • For the run log: uncomment and duplicate the example zone (see notes there).
+#
+# Ships safe: reads only; the run log is inert until you opt in.
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# 1) HERO — sensor.watering_situation
+# -----------------------------------------------------------------------------
+# One plain-English headline for the CURRENT state, plus a detail line that
+# appends each program's mode and next run. Trigger-based so it recomputes on
+# any relevant change (and once a minute, and at HA start) without a polling
+# template hammering the recorder.
+#
+# State (short, for badges): "Rain skip" · "System off" · "Watering" · "Idle".
+# The status icons in the headline are optional flavor — delete them if you
+# prefer plain text; nothing depends on them.
+# -----------------------------------------------------------------------------
+
+# Per-program last-run stamps, written by the completion report below and read by
+# any "last watered" card you build. `initial:` omitted so they survive restarts.
+input_datetime:
+  lawn_last_run_start:
+    name: Lawn Last Run Start
+    has_date: true
+    has_time: true
+  lawn_last_run_end:
+    name: Lawn Last Run End
+    has_date: true
+    has_time: true
+  dripper_last_run_start:
+    name: Dripper Last Run Start
+    has_date: true
+    has_time: true
+  dripper_last_run_end:
+    name: Dripper Last Run End
+    has_date: true
+    has_time: true
+
+template:
+  - trigger:
+      - trigger: state
+        entity_id:
+          - binary_sensor.irrigation_rain_delay
+          - switch.irrigation_enabled
+          - binary_sensor.irrigation_any_zone_running
+          - sensor.lawn_next_run
+          - sensor.dripper_next_run
+          - input_select.lawn_schedule_mode
+          - input_select.dripper_schedule_mode
+      - trigger: time_pattern
+        minutes: "/1"
+      - trigger: homeassistant
+        event: start
+    sensor:
+      - name: "Watering Situation"
+        unique_id: watering_situation
+        icon: mdi:sprinkler-variant
+        state: >
+          {% if is_state('binary_sensor.irrigation_rain_delay','on') %}Rain skip
+          {% elif is_state('switch.irrigation_enabled','off') %}System off
+          {% elif is_state('binary_sensor.irrigation_any_zone_running','on') %}Watering
+          {% else %}Idle{% endif %}
+        attributes:
+          # Plain-English "what's happening right now".
+          headline: >
+            {% if is_state('binary_sensor.irrigation_rain_delay','on') %}
+              🌧️ Rain skip active — scheduled watering is on hold
+            {% elif is_state('switch.irrigation_enabled','off') %}
+              ⚠️ System OFF — automatic watering is disabled
+            {% elif is_state('binary_sensor.irrigation_any_zone_running','on') %}
+              💦 Watering now — a zone is running
+            {% else %}
+              Idle — nothing watering right now
+            {% endif %}
+          # "What's next" — each program's mode and next run. Reads the modes
+          # package if present; falls back to safe text so the hero never shows
+          # "unknown". next-run strings come from sensor.<prog>_next_run.
+          detail: >-
+            {%- set lm = states('input_select.lawn_schedule_mode') -%}
+            {%- set dm = states('input_select.dripper_schedule_mode') -%}
+            {%- set bad = ['unknown','unavailable','none',''] -%}
+            {%- set lm = 'Off' if lm in bad else lm -%}
+            {%- set dm = 'Off' if dm in bad else dm -%}
+            {%- set lnr = states('sensor.lawn_next_run') -%}
+            {%- set dnr = states('sensor.dripper_next_run') -%}
+            {%- set lnr = 'not scheduled' if lnr in bad else lnr -%}
+            {%- set dnr = 'not scheduled' if dnr in bad else dnr -%}
+            Lawns: {{ lm }}{% if lm != 'Off' %} · next {{ lnr }}{% endif %} — Drippers: {{ dm }}{% if dm != 'Off' %} · next {{ dnr }}{% endif %}{% if is_state('binary_sensor.irrigation_rain_delay','on') %} — (scheduled runs held by the rain skip){% endif %}
+          # Optional color hint for a mushroom / template card.
+          icon_color: >
+            {% if is_state('binary_sensor.irrigation_rain_delay','on') %}blue
+            {% elif is_state('switch.irrigation_enabled','off') %}grey
+            {% elif is_state('binary_sensor.irrigation_any_zone_running','on') %}green
+            {% else %}blue-grey{% endif %}
+
+
+# -----------------------------------------------------------------------------
+# 2) COMPLETION REPORT — automation: irrigation_completion_report
+# -----------------------------------------------------------------------------
+# Fires ~30 seconds after the last zone stops (debounce so a brief gap between
+# stations doesn't trigger it mid-program), and ONLY when input_text.
+# irrigation_active_plan is set. Your adapter's cycle scripts set that to the
+# program key ("lawn" / "dripper") at the start; ad-hoc single-zone manual runs
+# do NOT set it, so they don't generate a report.
+#
+# WHY EPOCH-SECONDS TIMESTAMP MATH (and not a tidy datetime subtraction):
+#   A `variables:` block renders datetime objects back to STRINGS, so a naive
+#   `end - start` on datetimes fails (and even as objects you hit the classic
+#   naive-start vs aware-now mismatch). Converting BOTH ends to epoch seconds
+#   with as_timestamp() and subtracting is robust and timezone-safe. We measure
+#   WALL-CLOCK runtime (end − start), which is the honest number — it reflects
+#   what actually happened, including any controller stalls between stations.
+# -----------------------------------------------------------------------------
+automation:
+  - id: irrigation_completion_report
+    alias: Irrigation Completion Report
+    description: >-
+      Posts a friendly summary ~30s after a program finishes and stamps the
+      program's last-run helpers. Reads only adapter contract entities.
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.irrigation_any_zone_running
+        from: "on"
+        to: "off"
+        for: "00:00:30"
+    conditions:
+      # No active plan → this was an ad-hoc manual run, not a program. Skip.
+      - condition: template
+        value_template: "{{ states('input_text.irrigation_active_plan') | length > 1 }}"
+    actions:
+      - variables:
+          # Which program just ran. The adapter writes the program key here.
+          # Anything other than "dripper" is treated as the lawn program.
+          program: >-
+            {{ 'dripper' if (states('input_text.irrigation_active_plan') | lower | trim) == 'dripper' else 'lawn' }}
+          program_label: "{{ 'Dripper' if program == 'dripper' else 'Lawn' }}"
+
+          # WALL-CLOCK runtime via epoch seconds (see WHY note above).
+          start_ts: "{{ as_timestamp(states('input_datetime.irrigation_' ~ program ~ '_start'), 0) }}"
+          end_ts: "{{ as_timestamp(now()) }}"
+          elapsed_min: >-
+            {{ ((end_ts | float(0) - start_ts | float(0)) / 60) | round(0) | int
+               if start_ts | float(0) > 0 else 0 }}
+          total_h: "{{ elapsed_min | int // 60 }}"
+          total_m: "{{ elapsed_min | int % 60 }}"
+          duration_str: >-
+            {%- if total_h | int > 0 and total_m | int > 0 -%}
+              {{ total_h }} hour{{ 's' if total_h | int != 1 else '' }} and {{ total_m }} minute{{ 's' if total_m | int != 1 else '' }}
+            {%- elif total_h | int > 0 -%}
+              {{ total_h }} hour{{ 's' if total_h | int != 1 else '' }}
+            {%- else -%}
+              {{ total_m }} minute{{ 's' if total_m | int != 1 else '' }}
+            {%- endif -%}
+
+          # Human-friendly clock strings (local time).
+          start_time_str: "{{ start_ts | timestamp_custom('%-I:%M %p', true) if start_ts | float(0) > 0 else 'an unknown time' }}"
+          end_time_str: "{{ end_ts | timestamp_custom('%-I:%M %p', true) }}"
+          date_str: "{{ end_ts | timestamp_custom('%B %-d', true) }}"
+
+          full_message: >-
+            {{ program_label }} watering is complete. On {{ date_str }}, {{ program_label | lower }}
+            watering started at {{ start_time_str }} and finished at {{ end_time_str }}.
+            Measured runtime was {{ duration_str }}.
+
+      - action: persistent_notification.create
+        data:
+          title: "{{ program_label }} Watering Complete"
+          message: "{{ full_message }}"
+          # Reusing a fixed id overwrites the previous card (no pile-up).
+          notification_id: irrigation_report
+
+      # ---- Record this run for a "Last Watering" card ----------------------
+      # Stamp the program-specific start/end helpers. start = when the cycle
+      # began (the adapter stamped irrigation_<prog>_start); end = now. These
+      # feed your last-run template sensors, if you have them. If you don't use
+      # last-run helpers, you can delete this choose block.
+      - choose:
+          - conditions: "{{ program == 'dripper' }}"
+            sequence:
+              - action: input_datetime.set_datetime
+                target:
+                  entity_id: input_datetime.dripper_last_run_start
+                data: { datetime: "{{ states('input_datetime.irrigation_dripper_start') }}" }
+              - action: input_datetime.set_datetime
+                target:
+                  entity_id: input_datetime.dripper_last_run_end
+                data: { datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}" }
+        default:
+          - action: input_datetime.set_datetime
+            target:
+              entity_id: input_datetime.lawn_last_run_start
+            data: { datetime: "{{ states('input_datetime.irrigation_lawn_start') }}" }
+          - action: input_datetime.set_datetime
+            target:
+              entity_id: input_datetime.lawn_last_run_end
+            data: { datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}" }
+
+      # Clear the active plan so the next run starts fresh and we never
+      # double-fire on a subsequent brief on→off flicker.
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.irrigation_active_plan
+        data: { value: "" }
+    mode: single
+
+
+# =============================================================================
+# 3) RUN LOG (OPTIONAL) — measured, recorder-stable, per-zone watering history
+# =============================================================================
+# This block is COMMENTED OUT on purpose. Zones are entirely user-defined, so we
+# ship ONE fully-worked example zone for you to copy — once per real zone —
+# rather than hardcoding a set of zones you don't have.
+#
+# THE LESSON — why we don't graph the raw controller "station running" sensor:
+#   1) RECORDER CONTINUITY. When the controller integration reloads (a restart,
+#      or, painfully, a DHCP IP change), its entities can be re-created and LOSE
+#      their recorded history — your daily-minutes chart resets to zero mid-day.
+#      We MIRROR the raw signal into a Home-Assistant-OWNED trigger-based
+#      binary_sensor with a FIXED unique_id, so the recorded history survives
+#      integration reloads.
+#   2) STUCK-ON PROTECTION. A controller can occasionally report a station as
+#      "running" long after it stopped (a stall, a lost packet). Left unbounded,
+#      history_stats would then log hours of phantom watering. The mirror here is
+#      made STUCK-PROOF with `auto_off`: it turns itself off after (planned
+#      duration + a margin), so one bad reading can't corrupt the day's total.
+#      Pick a margin comfortably above your longest real run for that zone.
+#
+#   (Aside from the maintainers of the real system this came from: they later
+#   dropped the cap in favor of "measure, don't assume" plus a separate stuck-
+#   valve watchdog. Both are valid. For a drop-in public package we prefer the
+#   self-contained auto_off cap because it needs no extra watchdog to be safe.
+#   If you'd rather measure raw on-time to the second and run a watchdog, delete
+#   the `auto_off:` line.)
+#
+# HOW TO USE
+#   • Copy the `template:` mirror block and the two sensors below, ONCE per zone.
+#   • Replace, per copy:
+#       example_zone                       → your zone slug (e.g. front_lawn)
+#       "Example Zone"                     → your friendly zone name
+#       binary_sensor.YOUR_ZONE_RUNNING    → your controller's raw running sensor
+#       auto_off duration                  → that zone's max run + margin
+#   • Then point a chart / history card at sensor.<zone>_watering_minutes_today.
+# =============================================================================
+
+# template:
+#   # ---- Stuck-proof mirror of the raw "station running" signal --------------
+#   - trigger:
+#       - trigger: state
+#         entity_id:
+#           - binary_sensor.YOUR_ZONE_RUNNING     # <-- your controller's raw sensor
+#       - trigger: homeassistant
+#         event: start
+#     binary_sensor:
+#       - name: "Example Zone Watering"
+#         unique_id: example_zone_watering        # <-- FIXED, unique per zone
+#         device_class: running
+#         state: "{{ is_state('binary_sensor.YOUR_ZONE_RUNNING', 'on') }}"
+#         # Stuck-proof cap: force OFF this long after it turns ON. Set to the
+#         # zone's longest real run PLUS a margin (e.g. 30 min run -> 00:35:00).
+#         auto_off: "00:35:00"
+#
+#   # ---- Derived "minutes today" (recomputed on start + every 2 min) ---------
+#   - trigger:
+#       - trigger: homeassistant
+#         event: start
+#       - trigger: time_pattern
+#         minutes: "/2"
+#     sensor:
+#       - name: "Example Zone Watering Minutes Today"
+#         unique_id: example_zone_watering_minutes_today
+#         unit_of_measurement: "min"
+#         state_class: measurement
+#         icon: mdi:water-outline
+#         state: "{{ (states('sensor.example_zone_watering_today') | float(0) * 60) | round(0) }}"
+#
+# sensor:
+#   # ---- Daily on-time in hours (history_stats reads the STABLE mirror) -------
+#   - platform: history_stats
+#     name: "Example Zone Watering Today"
+#     unique_id: example_zone_watering_today
+#     entity_id: binary_sensor.example_zone_watering   # <-- the mirror, not the raw sensor
+#     state: "on"
+#     type: time
+#     start: "{{ today_at() }}"
+#     end: "{{ now() }}"

@@ -1,0 +1,425 @@
+# =============================================================================
+# ADAPTER — OpenSprinkler (the REFERENCE adapter)
+# =============================================================================
+# This is the piece that lets the (controller-agnostic) decision layer in this
+# repo drive a real OpenSprinkler controller. It is the ONE file that knows
+# about `opensprinkler.*` services and `switch.opensprinkler_*` entities;
+# everything else in the repo only ever talks to the small, stable set of
+# "contract" entities defined here.
+#
+# THIS IS THE CENTRAL ABSTRACTION. The decision layer never calls a controller
+# directly — it calls the three adapter hooks and reads the two gate entities:
+#
+#   HOOKS (scripts the decision layer calls)
+#     script.run_lawn_cycle       — run the LAWN program's zones, in order
+#     script.run_dripper_cycle    — run the DRIPPER program's zones, in order
+#     script.stop_all_irrigation  — stop everything now
+#
+#   GATES (entities the decision layer + these scripts read)
+#     switch.irrigation_enabled           ON  = system may water   (kill switch)
+#     binary_sensor.irrigation_rain_delay ON  = skip / rain delay active
+#
+#   STATUS
+#     binary_sensor.irrigation_any_zone_running  ON = a zone is watering
+#
+#   BOOKKEEPING (written by the hooks, read by the completion report package)
+#     input_datetime.irrigation_lawn_start     stamped now() when a lawn run starts
+#     input_datetime.irrigation_dripper_start  stamped now() when a dripper run starts
+#     input_text.irrigation_active_plan        the program key ("lawn" or "dripper")
+#
+# To use a DIFFERENT controller (Rain Bird, Zigbee valves, ESPHome relays, a
+# pile of generic switches, ...), do NOT edit the decision layer — write a
+# sibling adapter that provides these SAME entities. See
+# `adapters/generic_switch_adapter.yaml` for a ready-to-fill template and
+# `docs/adapters.md` for the full contract.
+#
+# -----------------------------------------------------------------------------
+# WITH THANKS
+# -----------------------------------------------------------------------------
+# This adapter stands entirely on other people's work, and we are grateful:
+#   * vinteo/hass-opensprinkler — the Home Assistant OpenSprinkler integration
+#     that exposes the `opensprinkler.*` services and per-station entities used
+#     below. None of this is possible without it.
+#   * nielsfaber/scheduler-component — the Scheduler that powers the optional
+#     "Schedule" watering mode in the decision layer.
+#   * the Home Assistant community — for the templating patterns, and years of
+#     forum answers we learned from.
+#   * Claude (Anthropic) — this repo was genericized, cross-checked, and
+#     documented with Claude's help.
+#
+# -----------------------------------------------------------------------------
+# NOT PERFECT / USE AT YOUR OWN RISK
+# -----------------------------------------------------------------------------
+# Given away freely under the MIT license, with NO warranty. It works well and
+# reliably in our own daily use, but irrigation moves water and costs money.
+# YOU are responsible for testing and safe operation. Please commission it with
+# the water physically OFF (or the pump breaker off) and watch a full cycle on
+# the dashboard before you trust it unattended.
+#
+# -----------------------------------------------------------------------------
+# INSTALL
+# -----------------------------------------------------------------------------
+#   1. Have the vinteo/hass-opensprinkler integration installed and working, so
+#      you have `switch.opensprinkler_enabled`,
+#      `binary_sensor.opensprinkler_rain_delay_active`, and one
+#      `switch.opensprinkler_<zone>_station_enabled` +
+#      `binary_sensor.opensprinkler_<zone>_station_running` per station.
+#   2. Copy this file into `config/packages/` (packages must be enabled — see
+#      the repo README).
+#   3. Edit the ZONE MAP below so the station indices + entity ids match YOUR
+#      controller. This is the only section most people need to touch.
+#   4. Reload YAML / restart Home Assistant, then commission with water OFF.
+#
+# -----------------------------------------------------------------------------
+# SHIPS SAFE
+# -----------------------------------------------------------------------------
+# Every per-zone duration defaults to 0 minutes, so a freshly-installed cycle
+# waters nothing until you deliberately set run times. `initial:` is omitted on
+# the duration/stamp helpers on purpose, so their values survive restarts.
+# =============================================================================
+
+
+# #############################################################################
+# ##  ZONE MAP — THE ONE THING YOU EDIT  #####################################
+# #############################################################################
+# OpenSprinkler's `opensprinkler.run_once` takes a POSITIONAL list of seconds,
+# one entry per physical station in order (station 1 first). Our example
+# controller has 8 stations:
+#
+#   pos 1  front_lawn_east    ]
+#   pos 2  front_lawn_west    ]
+#   pos 3  street_lawn        ]  LAWN program  (script.run_lawn_cycle)
+#   pos 4  side_lawn          ]
+#   pos 5  back_lawn_north    ]
+#   pos 6  back_lawn_south    ]
+#   pos 7  front_flowerbed_drippers   ]  DRIPPER program (script.run_dripper_cycle)
+#   pos 8  (unused)
+#
+# HOW TO ADAPT THIS TO YOUR CONTROLLER:
+#   * Rename / re-slug the `input_number.irrigation_duration_<slug>` helpers to
+#     match your zones (keep them 0-based safe: min 0).
+#   * In each cycle script's `run_seconds:` list, put each zone's seconds at its
+#     real station position and 0 everywhere else. The list length must equal
+#     your number of stations.
+#   * Update `binary_sensor.irrigation_any_zone_running` to OR your real
+#     `..._station_running` sensors.
+#   * "lawn" and "dripper" are just two example programs. To add a program,
+#     duplicate a cycle script under a new name and re-point your schedules.
+# #############################################################################
+
+
+# -----------------------------------------------------------------------------
+# INPUT HELPERS — per-zone durations + bookkeeping
+# -----------------------------------------------------------------------------
+# NOTE: `initial:` intentionally omitted so values survive HA restarts. Because
+# min is 0, an uninitialized helper reads 0 → the zone is skipped → ships safe.
+input_number:
+  # ---- LAWN program durations (minutes; 0 = skip this zone in the cycle) ----
+  irrigation_duration_front_lawn_east:
+    name: Front Lawn East Duration
+    min: 0
+    max: 60
+    step: 1
+    unit_of_measurement: "min"
+    icon: mdi:sprinkler-variant
+    mode: slider
+  irrigation_duration_front_lawn_west:
+    name: Front Lawn West Duration
+    min: 0
+    max: 60
+    step: 1
+    unit_of_measurement: "min"
+    icon: mdi:sprinkler-variant
+    mode: slider
+  irrigation_duration_street_lawn:
+    name: Street Lawn Duration
+    min: 0
+    max: 60
+    step: 1
+    unit_of_measurement: "min"
+    icon: mdi:sprinkler-variant
+    mode: slider
+  irrigation_duration_side_lawn:
+    name: Side Lawn Duration
+    min: 0
+    max: 60
+    step: 1
+    unit_of_measurement: "min"
+    icon: mdi:sprinkler-variant
+    mode: slider
+  irrigation_duration_back_lawn_north:
+    name: Back Lawn North Duration
+    min: 0
+    max: 60
+    step: 1
+    unit_of_measurement: "min"
+    icon: mdi:sprinkler-variant
+    mode: slider
+  irrigation_duration_back_lawn_south:
+    name: Back Lawn South Duration
+    min: 0
+    max: 60
+    step: 1
+    unit_of_measurement: "min"
+    icon: mdi:sprinkler-variant
+    mode: slider
+
+  # ---- DRIPPER program durations ----
+  irrigation_duration_front_flowerbed_drippers:
+    name: Front Flowerbed Drippers Duration
+    min: 0
+    max: 60
+    step: 1
+    unit_of_measurement: "min"
+    icon: mdi:water-outline
+    mode: slider
+
+
+input_datetime:
+  # Stamped to now() at the START of a run by the matching cycle script; read by
+  # the completion-report package to compute measured wall-clock runtime.
+  irrigation_lawn_start:
+    name: Irrigation Lawn Start
+    has_date: true
+    has_time: true
+  irrigation_dripper_start:
+    name: Irrigation Dripper Start
+    has_date: true
+    has_time: true
+
+
+input_text:
+  # JSON snapshot of the plan the running cycle intends: {"<slug>": <minutes>}.
+  # Written by the cycle scripts; read by the completion report to compare
+  # planned vs actual. Kept small (only non-zero zones matter downstream).
+  irrigation_active_plan:
+    name: Irrigation Active Plan
+    max: 255
+
+
+# -----------------------------------------------------------------------------
+# CONTRACT ENTITIES — gates, status (all mapped from OpenSprinkler)
+# -----------------------------------------------------------------------------
+template:
+  - binary_sensor:
+      # GATE: rain delay. Mapped straight from the controller's native rain
+      # delay. ON = the decision layer / cycle scripts must NOT water.
+      - name: Irrigation Rain Delay
+        unique_id: irrigation_rain_delay
+        icon: mdi:weather-rainy
+        device_class: moisture
+        state: >-
+          {{ is_state('binary_sensor.opensprinkler_rain_delay_active', 'on') }}
+
+      # STATUS: any zone running. OR of every station's running sensor. Used by
+      # the completion report AND by the optional controller-reboot package
+      # (never power-cycle the controller while a zone is on).
+      # EDIT: list YOUR station_running sensors here.
+      - name: Irrigation Any Zone Running
+        unique_id: irrigation_any_zone_running
+        icon: mdi:sprinkler
+        device_class: running
+        state: >-
+          {{ is_state('binary_sensor.opensprinkler_front_lawn_east_station_running', 'on') or
+             is_state('binary_sensor.opensprinkler_front_lawn_west_station_running', 'on') or
+             is_state('binary_sensor.opensprinkler_street_lawn_station_running', 'on') or
+             is_state('binary_sensor.opensprinkler_side_lawn_station_running', 'on') or
+             is_state('binary_sensor.opensprinkler_back_lawn_north_station_running', 'on') or
+             is_state('binary_sensor.opensprinkler_back_lawn_south_station_running', 'on') or
+             is_state('binary_sensor.opensprinkler_front_flowerbed_drippers_station_running', 'on') }}
+
+  - switch:
+      # GATE: master kill switch. A thin mirror of the controller's own enable
+      # switch, exposed under the canonical contract name so the decision layer
+      # never has to know it's OpenSprinkler underneath. ON = system may water.
+      - name: Irrigation Enabled
+        unique_id: irrigation_enabled
+        icon: mdi:power
+        state: "{{ is_state('switch.opensprinkler_enabled', 'on') }}"
+        turn_on:
+          - action: switch.turn_on
+            target:
+              entity_id: switch.opensprinkler_enabled
+        turn_off:
+          - action: switch.turn_off
+            target:
+              entity_id: switch.opensprinkler_enabled
+
+
+# -----------------------------------------------------------------------------
+# HOOKS — the three scripts the decision layer calls
+# -----------------------------------------------------------------------------
+script:
+
+  # ===========================================================================
+  # script.run_lawn_cycle
+  # ===========================================================================
+  # Runs the LAWN zones sequentially with each zone's scheduled duration (0 =
+  # skipped). OpenSprinkler sequences them itself via run_once, so we just hand
+  # it one seconds-per-station list.
+  #
+  # SELF-ENFORCED GATES (checked FIRST — the decision layer trusts the adapter
+  # to refuse unsafe runs, so every entry path is protected):
+  #   * switch.irrigation_enabled must be ON  → else abort
+  #   * binary_sensor.irrigation_rain_delay must be OFF → else abort
+  # We gate rain delay in HA on purpose: OpenSprinkler's run_once endpoint
+  # deliberately treats itself as a manual override and IGNORES the firmware
+  # rain delay, so the device alone would not stop us.
+  run_lawn_cycle:
+    alias: Run Lawn Cycle
+    description: >-
+      Adapter hook. Runs the LAWN program's zones with their scheduled
+      durations. Aborts if the system is disabled or a rain delay is active.
+    sequence:
+      # ---- Gate 1: master kill switch ----
+      - if:
+          - condition: state
+            entity_id: switch.irrigation_enabled
+            state: "off"
+        then:
+          - action: persistent_notification.create
+            data:
+              title: Irrigation Blocked
+              message: >-
+                A lawn cycle was requested but irrigation is disabled
+                (switch.irrigation_enabled is off). Enable it to allow watering.
+              notification_id: irrigation_blocked
+          - stop: "Irrigation disabled"
+
+      # ---- Gate 2: rain delay ----
+      - if:
+          - condition: state
+            entity_id: binary_sensor.irrigation_rain_delay
+            state: "on"
+        then:
+          - action: persistent_notification.create
+            data:
+              title: Irrigation Blocked
+              message: >-
+                A lawn cycle was requested but a rain delay is active. Cancel
+                the rain delay to water sooner.
+              notification_id: irrigation_blocked
+          - stop: "Rain delay active"
+
+      # ---- Build the plan + stamp the start time ----
+      - variables:
+          d_fle_min: "{{ states('input_number.irrigation_duration_front_lawn_east') | float(0) | round(1) }}"
+          d_flw_min: "{{ states('input_number.irrigation_duration_front_lawn_west') | float(0) | round(1) }}"
+          d_stl_min: "{{ states('input_number.irrigation_duration_street_lawn')     | float(0) | round(1) }}"
+          d_sdl_min: "{{ states('input_number.irrigation_duration_side_lawn')       | float(0) | round(1) }}"
+          d_bln_min: "{{ states('input_number.irrigation_duration_back_lawn_north') | float(0) | round(1) }}"
+          d_bls_min: "{{ states('input_number.irrigation_duration_back_lawn_south') | float(0) | round(1) }}"
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.irrigation_active_plan
+        data:
+          # The completion report keys off this being the PROGRAM name.
+          value: "lawn"
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.irrigation_lawn_start
+        data: { datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}" }
+
+      # ---- Actuate. run_seconds is POSITIONAL — one entry per station, in
+      #      order. Lawn zones occupy positions 1-6; drippers (7) and the unused
+      #      station (8) get 0. EDIT this list to match your station count/order.
+      - action: opensprinkler.run_once
+        data:
+          entity_id: switch.opensprinkler_enabled
+          run_seconds:
+            - "{{ (d_fle_min | float * 60) | int }}"
+            - "{{ (d_flw_min | float * 60) | int }}"
+            - "{{ (d_stl_min | float * 60) | int }}"
+            - "{{ (d_sdl_min | float * 60) | int }}"
+            - "{{ (d_bln_min | float * 60) | int }}"
+            - "{{ (d_bls_min | float * 60) | int }}"
+            - 0
+            - 0
+          continue_running_stations: false
+    mode: single
+
+  # ===========================================================================
+  # script.run_dripper_cycle
+  # ===========================================================================
+  # Same shape as the lawn cycle, for the DRIPPER program. Add a d_<x>_min
+  # variable + a JSON entry + put the seconds at the right station position when
+  # you add dripper zones.
+  run_dripper_cycle:
+    alias: Run Dripper Cycle
+    description: >-
+      Adapter hook. Runs the DRIPPER program's zones with their scheduled
+      durations. Aborts if the system is disabled or a rain delay is active.
+    sequence:
+      # ---- Gate 1: master kill switch ----
+      - if:
+          - condition: state
+            entity_id: switch.irrigation_enabled
+            state: "off"
+        then:
+          - action: persistent_notification.create
+            data:
+              title: Irrigation Blocked
+              message: >-
+                A dripper cycle was requested but irrigation is disabled
+                (switch.irrigation_enabled is off). Enable it to allow watering.
+              notification_id: irrigation_blocked
+          - stop: "Irrigation disabled"
+
+      # ---- Gate 2: rain delay ----
+      - if:
+          - condition: state
+            entity_id: binary_sensor.irrigation_rain_delay
+            state: "on"
+        then:
+          - action: persistent_notification.create
+            data:
+              title: Irrigation Blocked
+              message: >-
+                A dripper cycle was requested but a rain delay is active. Cancel
+                the rain delay to water sooner.
+              notification_id: irrigation_blocked
+          - stop: "Rain delay active"
+
+      # ---- Build the plan + stamp the start time ----
+      - variables:
+          d_drp_min: "{{ states('input_number.irrigation_duration_front_flowerbed_drippers') | float(0) | round(1) }}"
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.irrigation_active_plan
+        data:
+          value: "dripper"
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.irrigation_dripper_start
+        data: { datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}" }
+
+      # ---- Actuate. Drippers are at position 7 here; lawns (1-6) and the
+      #      unused station (8) get 0. EDIT to match your controller.
+      - action: opensprinkler.run_once
+        data:
+          entity_id: switch.opensprinkler_enabled
+          run_seconds:
+            - 0
+            - 0
+            - 0
+            - 0
+            - 0
+            - 0
+            - "{{ (d_drp_min | float * 60) | int }}"
+            - 0
+          continue_running_stations: false
+    mode: single
+
+  # ===========================================================================
+  # script.stop_all_irrigation
+  # ===========================================================================
+  # Stop whatever is running, immediately. Global — works regardless of which
+  # program started it.
+  stop_all_irrigation:
+    alias: Stop All Irrigation
+    description: Adapter hook. Stop all irrigation zones immediately.
+    sequence:
+      - action: opensprinkler.stop
+        data:
+          entity_id: switch.opensprinkler_enabled
+    mode: single

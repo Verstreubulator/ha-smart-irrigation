@@ -1,0 +1,592 @@
+# =============================================================================
+# SMART MODE — soil-moisture-demand watering with a learned drying rate
+# =============================================================================
+# Part of ha-smart-irrigation. This is the "Smart" scheduling mode for the two
+# example programs, `lawn` and `dripper`. Instead of watering on a clock, Smart
+# mode watches your soil moisture and waters only when the driest sensor in a
+# program's zone has dropped below a threshold you set — then it holds off until
+# a sensible hour of the day so you get one deliberate watering, not a twitchy
+# reaction to every dip. It also quietly learns how fast your soil dries so the
+# next-run estimate gets better over a few cycles.
+#
+# This layer is grateful, borrowed work. The scheduling philosophy grew out of
+# the Home Assistant community's shared packages; the reference controller we
+# built this against is the wonderful `vinteo/hass-opensprinkler` integration;
+# and the mode/schedule plumbing this composes with leans on the
+# `nielsfaber/scheduler-component`. This particular package was genericized and
+# documented with the help of Claude (Anthropic). Thank you, all of you.
+#
+# It is given away freely (MIT), with no warranty, and it is not perfect. It has
+# run reliably in our own yard for a full season, but irrigation moves water and
+# costs money. You are responsible for testing it. Please run it with the water
+# physically OFF first, watch the entities behave for a day or two, and only then
+# let it open a valve. In our setup this worked well; yours will differ.
+#
+# -----------------------------------------------------------------------------
+# WHAT THIS FILE PROVIDES  (per program: lawn + dripper)
+# -----------------------------------------------------------------------------
+#   input_number.<prog>_water_below_threshold  — water when driest sensor < this
+#   sensor.<prog>_soil_moisture_min             — MIN across YOUR soil sensors
+#   binary_sensor.<prog>_needs_water            — ON when min < threshold
+#   input_boolean.<prog>_smart_armed            — a watering is pending
+#   input_number.<prog>_smart_armed_low         — trough tracked while armed
+#   input_datetime.<prog>_smart_check_time      — when an armed watering runs
+#   input_number.<prog>_smart_dry_rate          — LEARNED drying rate (%/day)
+#   input_number.<prog>_smart_last_sample       — learner bookkeeping
+#   input_datetime.<prog>_smart_sample_at       — learner bookkeeping
+#   automation <prog>_smart_monitor  — arm / track-low / cancel
+#   automation <prog>_smart_run      — fire the pending watering at check time
+#   automation <prog>_smart_learn_rate — refine the drying rate every 6h
+#   automation <prog>_smart_seed_defaults — one-time sensible defaults on start
+#
+# -----------------------------------------------------------------------------
+# DEPENDS ON  (install these first — Smart mode does nothing without them)
+# -----------------------------------------------------------------------------
+#   1. AN ADAPTER (exactly one) that provides the actuation hooks + gates:
+#        script.run_lawn_cycle       — runs the lawn program's zones
+#        script.run_dripper_cycle    — runs the dripper program's zones
+#        switch.irrigation_enabled           (the adapter's cycle scripts must
+#        binary_sensor.irrigation_rain_delay  self-enforce both of these gates)
+#      This package NEVER calls a controller service directly — only the hooks.
+#      See adapters/ for the OpenSprinkler adapter and the generic template.
+#   2. THE MODES PACKAGE, which defines the per-program mode selector:
+#        input_select.lawn_schedule_mode    (Schedule, Sunrise, Sunrise +
+#                                             Schedule, Interval, Smart, Off)
+#        input_select.dripper_schedule_mode (Schedule, Interval, Smart, Off)
+#      Everything here is gated on that selector == 'Smart', so Smart mode stays
+#      completely inert unless you choose it. (The learner is the one exception —
+#      it learns your drying rate in every mode so the estimate is ready the
+#      moment you switch to Smart. It only reads sensors; it never waters.)
+#   3. YOUR OWN SOIL MOISTURE SENSORS. Out of the box the sensor lists below are
+#      placeholders (sensor.YOUR_LAWN_SOIL_MOISTURE_1, ...). Until you replace
+#      them with real entity_ids, sensor.<prog>_soil_moisture_min is
+#      `unavailable`, binary_sensor.<prog>_needs_water is `unavailable`, and NO
+#      watering can ever arm. That is the intended ship-safe default — this file
+#      cannot open a valve until you tell it what your soil looks like.
+#
+# -----------------------------------------------------------------------------
+# INSTALL
+# -----------------------------------------------------------------------------
+#   1. Copy this file into config/packages/ (packages must be enabled in
+#      configuration.yaml:  homeassistant:  packages: !include_dir_named packages).
+#   2. Edit the two `ids` lists in the template section below to list YOUR soil
+#      moisture sensors (see the big comment there). This is the one edit that
+#      matters — nothing else needs changing to get going.
+#   3. Restart Home Assistant (new template sensors + helpers need a full
+#      restart; a YAML reload is not enough the first time).
+#   4. With the water still OFF, set input_select.<prog>_schedule_mode = Smart,
+#      set your threshold, and watch input_boolean.<prog>_smart_armed and
+#      sensor.<prog>_soil_moisture_min behave for a day before trusting it.
+#
+# WHAT TO EDIT:  the two soil-sensor `ids` lists (required); the threshold and
+#      check-time defaults (optional; tune from your dashboard afterwards).
+# OPTIONAL BLOCKS:  none here are optional — but the whole file is only active in
+#      'Smart' mode, so if you never select Smart it simply sits idle.
+#
+# NOTE ON PERSISTENCE:  `initial:` is intentionally omitted on the helpers that
+#      must survive a restart (the learned drying rate, the trough tracker, the
+#      learner bookkeeping, your tuned threshold and check time). Home Assistant
+#      restores their last value across restarts; a fixed `initial:` would wipe
+#      your tuning — and the learning — on every boot. Sensible starting values
+#      are seeded once by the <prog>_smart_seed_defaults automations below.
+# =============================================================================
+
+input_number:
+  # ---- Threshold: water when the DRIEST sensor in the zone falls below this ---
+  # Because every sensor in a program shares ONE watering action (one valve per
+  # zone, in our setup), the driest sensor governs. Set these from your
+  # dashboard. Starts low (min) so it ships conservative; the seed automation
+  # nudges it to a sane starting point on first boot. initial omitted to persist.
+  lawn_water_below_threshold:
+    name: Lawn — Water Below
+    icon: mdi:water-percent
+    min: 5
+    max: 90
+    step: 1
+    unit_of_measurement: "%"
+    mode: slider
+  dripper_water_below_threshold:
+    name: Dripper — Water Below
+    icon: mdi:water-percent
+    min: 5
+    max: 90
+    step: 1
+    unit_of_measurement: "%"
+    mode: slider
+
+  # ---- Smart-mode trough trackers -------------------------------------------
+  # While a program is "armed" (soil dropped below the threshold and a watering
+  # is pending), this holds the LOWEST driest-sensor reading seen since arming.
+  # The monitor cancels the pending watering if the driest sensor later climbs
+  # >= 10 points above this low — i.e. rain or hand-watering already recovered
+  # the soil, so we don't need to water. initial omitted (transient, no restore).
+  lawn_smart_armed_low:
+    name: Lawn Smart Armed Low
+    min: 0
+    max: 100
+    step: 0.1
+    unit_of_measurement: "%"
+    icon: mdi:water-minus
+  dripper_smart_armed_low:
+    name: Dripper Smart Armed Low
+    min: 0
+    max: 100
+    step: 0.1
+    unit_of_measurement: "%"
+    icon: mdi:water-minus
+
+  # ---- Learned drying rate (%/day) ------------------------------------------
+  # An EMA the learner refines every 6h from your own moisture history. Seeded
+  # to ~4 %/day (a mild starting guess) and improves over a few cycles. Because
+  # it is a rolling average it also adapts to weather and season. initial omitted
+  # so it PERSISTS and keeps learning across restarts — do not add initial here.
+  lawn_smart_dry_rate:
+    name: Lawn Smart Drying Rate
+    min: 0.1
+    max: 50
+    step: 0.1
+    unit_of_measurement: "%/day"
+    icon: mdi:trending-down
+  dripper_smart_dry_rate:
+    name: Dripper Smart Drying Rate
+    min: 0.1
+    max: 50
+    step: 0.1
+    unit_of_measurement: "%/day"
+    icon: mdi:trending-down
+
+  # ---- Learner bookkeeping: last moisture sample (for the next delta) --------
+  lawn_smart_last_sample:
+    name: Lawn Smart Last Sample
+    min: 0
+    max: 100
+    step: 0.1
+    unit_of_measurement: "%"
+    icon: mdi:water-percent
+  dripper_smart_last_sample:
+    name: Dripper Smart Last Sample
+    min: 0
+    max: 100
+    step: 0.1
+    unit_of_measurement: "%"
+    icon: mdi:water-percent
+
+input_boolean:
+  # Smart-mode "armed" flags — ON means a watering is PENDING for that program
+  # (the driest sensor dropped below the threshold) and will run at the program's
+  # smart check time, UNLESS the soil recovers >= 10 points first. Set/cleared by
+  # the *_smart_monitor / *_smart_run automations. No restore needed — the
+  # monitor re-evaluates on HA start.
+  lawn_smart_armed:
+    name: Lawn Smart Watering Armed
+    icon: mdi:water-alert
+  dripper_smart_armed:
+    name: Dripper Smart Watering Armed
+    icon: mdi:water-alert
+
+input_datetime:
+  # ---- Smart-mode check time -------------------------------------------------
+  # Soil is watched continuously, but an ARMED watering only fires at this time
+  # of day, so you water once at a sensible hour instead of the instant the soil
+  # dips. Default 13:00 (seeded on first boot). initial omitted so your chosen
+  # time survives restarts.
+  lawn_smart_check_time:
+    name: Lawn Smart Check Time
+    has_date: false
+    has_time: true
+  dripper_smart_check_time:
+    name: Dripper Smart Check Time
+    has_date: false
+    has_time: true
+
+  # ---- Learner bookkeeping: timestamp of the last sample ---------------------
+  # Lets the learner compute elapsed days precisely between samples. Persisted.
+  lawn_smart_sample_at:
+    name: Lawn Smart Sample At
+    has_date: true
+    has_time: true
+  dripper_smart_sample_at:
+    name: Dripper Smart Sample At
+    has_date: true
+    has_time: true
+
+
+# =============================================================================
+# TEMPLATE SENSORS — the driest reading per program + the needs-water flag
+# =============================================================================
+template:
+  - sensor:
+      # -----------------------------------------------------------------------
+      # sensor.<prog>_soil_moisture_min  —  THE DRIEST SENSOR GOVERNS
+      # -----------------------------------------------------------------------
+      # >>> THIS IS THE ONE EDIT THAT MATTERS. <<<
+      # List YOUR OWN soil moisture sensors for each program in the `ids` lists
+      # below (replace the sensor.YOUR_* placeholders). Add or remove lines to
+      # match how many probes you have — there is no fixed count.
+      #
+      # WHY MIN, NOT AVERAGE: every sensor in a program's zone shares ONE valve /
+      # one watering action. So the group "needs water" as soon as ANY single
+      # probe is dry — the DRIEST sensor governs, not the average. Averaging would
+      # let a soggy corner mask a parched one.
+      #
+      # `select('is_number')` filters out any sensor that is currently
+      # unavailable / unknown BEFORE taking the min, so one dead probe can't
+      # break the reading. And `availability` makes the whole sensor
+      # `unavailable` when NONE of the listed sensors report a number — which,
+      # with the placeholders left in place, is exactly what keeps Smart mode
+      # inert and non-watering until you configure real sensors.
+      - name: "Lawn Soil Moisture Min"
+        unique_id: lawn_soil_moisture_min
+        icon: mdi:water-alert-outline
+        unit_of_measurement: "%"
+        state_class: measurement
+        availability: >
+          {% set ids = [
+            'sensor.YOUR_LAWN_SOIL_MOISTURE_1',
+            'sensor.YOUR_LAWN_SOIL_MOISTURE_2',
+            'sensor.YOUR_LAWN_SOIL_MOISTURE_3'] %}
+          {{ ids | map('states') | select('is_number') | list | count > 0 }}
+        state: >
+          {% set ids = [
+            'sensor.YOUR_LAWN_SOIL_MOISTURE_1',
+            'sensor.YOUR_LAWN_SOIL_MOISTURE_2',
+            'sensor.YOUR_LAWN_SOIL_MOISTURE_3'] %}
+          {% set vals = ids | map('states') | select('is_number') | map('float') | list %}
+          {{ vals | min }}
+
+      - name: "Dripper Soil Moisture Min"
+        unique_id: dripper_soil_moisture_min
+        icon: mdi:water-alert-outline
+        unit_of_measurement: "%"
+        state_class: measurement
+        availability: >
+          {% set ids = [
+            'sensor.YOUR_DRIPPER_SOIL_MOISTURE_1',
+            'sensor.YOUR_DRIPPER_SOIL_MOISTURE_2',
+            'sensor.YOUR_DRIPPER_SOIL_MOISTURE_3'] %}
+          {{ ids | map('states') | select('is_number') | list | count > 0 }}
+        state: >
+          {% set ids = [
+            'sensor.YOUR_DRIPPER_SOIL_MOISTURE_1',
+            'sensor.YOUR_DRIPPER_SOIL_MOISTURE_2',
+            'sensor.YOUR_DRIPPER_SOIL_MOISTURE_3'] %}
+          {% set vals = ids | map('states') | select('is_number') | map('float') | list %}
+          {{ vals | min }}
+
+  - binary_sensor:
+      # needs-water flags: group MIN (driest sensor) < the user threshold.
+      # `availability` keeps these `unavailable` (not falsely "off") whenever the
+      # min sensor has no data, so downstream logic can tell "wet enough" apart
+      # from "no sensors yet".
+      - name: "Lawn Needs Water"
+        unique_id: lawn_needs_water
+        icon: mdi:watering-can
+        availability: >
+          {{ states('sensor.lawn_soil_moisture_min') | is_number }}
+        state: >
+          {{ states('sensor.lawn_soil_moisture_min') | float
+             < states('input_number.lawn_water_below_threshold') | float(0) }}
+
+      - name: "Dripper Needs Water"
+        unique_id: dripper_needs_water
+        icon: mdi:watering-can
+        availability: >
+          {{ states('sensor.dripper_soil_moisture_min') | is_number }}
+        state: >
+          {{ states('sensor.dripper_soil_moisture_min') | float
+             < states('input_number.dripper_water_below_threshold') | float(0) }}
+
+
+# =============================================================================
+# AUTOMATIONS
+# =============================================================================
+# LIFECYCLE of a Smart watering (per program):
+#   ARM    — the driest sensor first drops below the threshold. Record the
+#            current reading as the trough (_smart_armed_low) and set _smart_armed.
+#   TRACK  — while armed, if it drops further, lower the recorded trough.
+#   CANCEL — while armed, if it recovers >= 10 points above the trough (rain or
+#            hand-watering got there first), disarm — no watering needed.
+#   RUN    — at <prog>_smart_check_time, if still armed, run the cycle via the
+#            adapter hook and disarm.
+# Everything is gated on the program's mode == 'Smart'. The cur >= 0 guards mean
+# that when the min sensor is `unavailable` (cur resolves to -1), nothing ever
+# arms — the ship-safe default.
+automation:
+  # ---------------------------------------------------------------------------
+  # Lawn — Smart monitor (arm / track-low / cancel)
+  # ---------------------------------------------------------------------------
+  - id: lawn_smart_monitor
+    alias: Lawn — Smart Monitor
+    description: Arm / track / cancel the pending Smart watering as lawn soil moisture changes.
+    triggers:
+      - trigger: state
+        entity_id: sensor.lawn_soil_moisture_min
+      - trigger: state
+        entity_id: input_number.lawn_water_below_threshold
+      - trigger: homeassistant
+        event: start
+    conditions:
+      - condition: state
+        entity_id: input_select.lawn_schedule_mode
+        state: Smart
+    variables:
+      cur: "{{ states('sensor.lawn_soil_moisture_min') | float(-1) }}"
+      thr: "{{ states('input_number.lawn_water_below_threshold') | float(0) }}"
+      armed: "{{ is_state('input_boolean.lawn_smart_armed', 'on') }}"
+      low: "{{ states('input_number.lawn_smart_armed_low') | float(100) }}"
+    actions:
+      - choose:
+          # ARM — newly below threshold
+          - conditions: "{{ not armed and cur >= 0 and cur < thr }}"
+            sequence:
+              - action: input_boolean.turn_on
+                target: { entity_id: input_boolean.lawn_smart_armed }
+              - action: input_number.set_value
+                target: { entity_id: input_number.lawn_smart_armed_low }
+                data: { value: "{{ cur }}" }
+          # TRACK — armed and dropped further: lower the recorded trough
+          - conditions: "{{ armed and cur >= 0 and cur < low }}"
+            sequence:
+              - action: input_number.set_value
+                target: { entity_id: input_number.lawn_smart_armed_low }
+                data: { value: "{{ cur }}" }
+          # CANCEL — armed and recovered >= 10 points above the trough
+          - conditions: "{{ armed and cur >= 0 and cur >= (low + 10) }}"
+            sequence:
+              - action: input_boolean.turn_off
+                target: { entity_id: input_boolean.lawn_smart_armed }
+    mode: queued
+    max: 10
+
+  # ---------------------------------------------------------------------------
+  # Lawn — Smart run (fire the pending watering at the check time)
+  # ---------------------------------------------------------------------------
+  - id: lawn_smart_run
+    alias: Lawn — Smart Run
+    description: At the Smart check time, run the lawn cycle if a watering is armed, then disarm.
+    triggers:
+      - trigger: time
+        at: input_datetime.lawn_smart_check_time
+    conditions:
+      - condition: state
+        entity_id: input_select.lawn_schedule_mode
+        state: Smart
+      - condition: state
+        entity_id: input_boolean.lawn_smart_armed
+        state: "on"
+    actions:
+      # Adapter hook — never a controller service. The adapter's cycle script
+      # self-enforces the switch.irrigation_enabled / binary_sensor.irrigation_
+      # rain_delay gates, so we don't repeat them here.
+      - action: script.run_lawn_cycle
+        data: {}
+      - action: input_boolean.turn_off
+        target: { entity_id: input_boolean.lawn_smart_armed }
+    mode: single
+
+  # ---------------------------------------------------------------------------
+  # Dripper — Smart monitor (arm / track-low / cancel)
+  # ---------------------------------------------------------------------------
+  - id: dripper_smart_monitor
+    alias: Dripper — Smart Monitor
+    description: Arm / track / cancel the pending Smart watering as dripper soil moisture changes.
+    triggers:
+      - trigger: state
+        entity_id: sensor.dripper_soil_moisture_min
+      - trigger: state
+        entity_id: input_number.dripper_water_below_threshold
+      - trigger: homeassistant
+        event: start
+    conditions:
+      - condition: state
+        entity_id: input_select.dripper_schedule_mode
+        state: Smart
+    variables:
+      cur: "{{ states('sensor.dripper_soil_moisture_min') | float(-1) }}"
+      thr: "{{ states('input_number.dripper_water_below_threshold') | float(0) }}"
+      armed: "{{ is_state('input_boolean.dripper_smart_armed', 'on') }}"
+      low: "{{ states('input_number.dripper_smart_armed_low') | float(100) }}"
+    actions:
+      - choose:
+          # ARM — newly below threshold
+          - conditions: "{{ not armed and cur >= 0 and cur < thr }}"
+            sequence:
+              - action: input_boolean.turn_on
+                target: { entity_id: input_boolean.dripper_smart_armed }
+              - action: input_number.set_value
+                target: { entity_id: input_number.dripper_smart_armed_low }
+                data: { value: "{{ cur }}" }
+          # TRACK — armed and dropped further: lower the recorded trough
+          - conditions: "{{ armed and cur >= 0 and cur < low }}"
+            sequence:
+              - action: input_number.set_value
+                target: { entity_id: input_number.dripper_smart_armed_low }
+                data: { value: "{{ cur }}" }
+          # CANCEL — armed and recovered >= 10 points above the trough
+          - conditions: "{{ armed and cur >= 0 and cur >= (low + 10) }}"
+            sequence:
+              - action: input_boolean.turn_off
+                target: { entity_id: input_boolean.dripper_smart_armed }
+    mode: queued
+    max: 10
+
+  # ---------------------------------------------------------------------------
+  # Dripper — Smart run (fire the pending watering at the check time)
+  # ---------------------------------------------------------------------------
+  - id: dripper_smart_run
+    alias: Dripper — Smart Run
+    description: At the Smart check time, run the dripper cycle if a watering is armed, then disarm.
+    triggers:
+      - trigger: time
+        at: input_datetime.dripper_smart_check_time
+    conditions:
+      - condition: state
+        entity_id: input_select.dripper_schedule_mode
+        state: Smart
+      - condition: state
+        entity_id: input_boolean.dripper_smart_armed
+        state: "on"
+    actions:
+      - action: script.run_dripper_cycle
+        data: {}
+      - action: input_boolean.turn_off
+        target: { entity_id: input_boolean.dripper_smart_armed }
+    mode: single
+
+  # ---------------------------------------------------------------------------
+  # Lawn — Smart learn drying rate (EMA, %/day)
+  # ---------------------------------------------------------------------------
+  # Samples sensor.lawn_soil_moisture_min every 6h. Feeds only DOWNWARD moves
+  # (drying) into an EMA — rises from rain/watering are ignored. Runs in EVERY
+  # mode (it only reads; it never waters) so the estimate is warm the moment you
+  # pick Smart. new = 0.75*old + 0.25*observed, clamped to 0.1–50 %/day.
+  - id: lawn_smart_learn_rate
+    alias: Lawn — Smart Learn Drying Rate
+    description: Refine the learned lawn drying rate (%/day) from moisture history.
+    triggers:
+      - trigger: time_pattern
+        hours: "/6"
+      - trigger: homeassistant
+        event: start
+    variables:
+      cur: "{{ states('sensor.lawn_soil_moisture_min') | float(-1) }}"
+      prev: "{{ states('input_number.lawn_smart_last_sample') | float(-1) }}"
+      prev_at: "{{ states('input_datetime.lawn_smart_sample_at') }}"
+      elapsed_d: >
+        {{ ((as_timestamp(now()) - as_timestamp(prev_at, 0)) / 86400)
+           if prev_at not in ['unknown','unavailable',''] else 0 }}
+      drop: "{{ prev - cur }}"
+      old_rate: "{{ states('input_number.lawn_smart_dry_rate') | float(4) }}"
+      obs_rate: "{{ (drop / elapsed_d) if elapsed_d > 0 else 0 }}"
+      new_rate: "{{ [[ (0.75 * old_rate + 0.25 * obs_rate), 0.1] | max, 50] | min }}"
+    actions:
+      # Only learn from a genuine dry-down: both samples valid, at least ~3.6h
+      # apart, and moisture fell by more than 0.3 points (ignore noise + rises).
+      - choose:
+          - conditions: "{{ cur >= 0 and prev >= 0 and elapsed_d >= 0.15 and drop > 0.3 }}"
+            sequence:
+              - action: input_number.set_value
+                target: { entity_id: input_number.lawn_smart_dry_rate }
+                data: { value: "{{ new_rate | round(2) }}" }
+      # Always record the current sample for the next comparison.
+      - if: "{{ cur >= 0 }}"
+        then:
+          - action: input_number.set_value
+            target: { entity_id: input_number.lawn_smart_last_sample }
+            data: { value: "{{ cur }}" }
+          - action: input_datetime.set_datetime
+            target: { entity_id: input_datetime.lawn_smart_sample_at }
+            data: { datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}" }
+    mode: single
+
+  # ---------------------------------------------------------------------------
+  # Dripper — Smart learn drying rate (EMA, %/day)
+  # ---------------------------------------------------------------------------
+  - id: dripper_smart_learn_rate
+    alias: Dripper — Smart Learn Drying Rate
+    description: Refine the learned dripper drying rate (%/day) from moisture history.
+    triggers:
+      - trigger: time_pattern
+        hours: "/6"
+      - trigger: homeassistant
+        event: start
+    variables:
+      cur: "{{ states('sensor.dripper_soil_moisture_min') | float(-1) }}"
+      prev: "{{ states('input_number.dripper_smart_last_sample') | float(-1) }}"
+      prev_at: "{{ states('input_datetime.dripper_smart_sample_at') }}"
+      elapsed_d: >
+        {{ ((as_timestamp(now()) - as_timestamp(prev_at, 0)) / 86400)
+           if prev_at not in ['unknown','unavailable',''] else 0 }}
+      drop: "{{ prev - cur }}"
+      old_rate: "{{ states('input_number.dripper_smart_dry_rate') | float(4) }}"
+      obs_rate: "{{ (drop / elapsed_d) if elapsed_d > 0 else 0 }}"
+      new_rate: "{{ [[ (0.75 * old_rate + 0.25 * obs_rate), 0.1] | max, 50] | min }}"
+    actions:
+      - choose:
+          - conditions: "{{ cur >= 0 and prev >= 0 and elapsed_d >= 0.15 and drop > 0.3 }}"
+            sequence:
+              - action: input_number.set_value
+                target: { entity_id: input_number.dripper_smart_dry_rate }
+                data: { value: "{{ new_rate | round(2) }}" }
+      - if: "{{ cur >= 0 }}"
+        then:
+          - action: input_number.set_value
+            target: { entity_id: input_number.dripper_smart_last_sample }
+            data: { value: "{{ cur }}" }
+          - action: input_datetime.set_datetime
+            target: { entity_id: input_datetime.dripper_smart_sample_at }
+            data: { datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}" }
+    mode: single
+
+  # ---------------------------------------------------------------------------
+  # Seed sensible defaults on first boot (both programs)
+  # ---------------------------------------------------------------------------
+  # These helpers omit `initial:` so they persist across restarts. On a fresh
+  # install they come up unset; this seeds a mild starting drying rate (4 %/day),
+  # a 13:00 check time, and a 30% threshold ONLY when the value is still unknown,
+  # so it never clobbers your later tuning. Delete this automation if you prefer
+  # to seed the values by hand.
+  - id: irrigation_smart_seed_defaults
+    alias: Irrigation — Smart Seed Defaults
+    description: One-time sensible defaults for the Smart helpers on a fresh install.
+    triggers:
+      - trigger: homeassistant
+        event: start
+    actions:
+      - choose:
+          - conditions: "{{ states('input_number.lawn_smart_dry_rate') in ['unknown','unavailable'] }}"
+            sequence:
+              - action: input_number.set_value
+                target: { entity_id: input_number.lawn_smart_dry_rate }
+                data: { value: 4 }
+      - choose:
+          - conditions: "{{ states('input_number.dripper_smart_dry_rate') in ['unknown','unavailable'] }}"
+            sequence:
+              - action: input_number.set_value
+                target: { entity_id: input_number.dripper_smart_dry_rate }
+                data: { value: 4 }
+      - choose:
+          - conditions: "{{ states('input_number.lawn_water_below_threshold') in ['unknown','unavailable'] }}"
+            sequence:
+              - action: input_number.set_value
+                target: { entity_id: input_number.lawn_water_below_threshold }
+                data: { value: 30 }
+      - choose:
+          - conditions: "{{ states('input_number.dripper_water_below_threshold') in ['unknown','unavailable'] }}"
+            sequence:
+              - action: input_number.set_value
+                target: { entity_id: input_number.dripper_water_below_threshold }
+                data: { value: 30 }
+      - choose:
+          - conditions: "{{ states('input_datetime.lawn_smart_check_time') in ['unknown','unavailable'] }}"
+            sequence:
+              - action: input_datetime.set_datetime
+                target: { entity_id: input_datetime.lawn_smart_check_time }
+                data: { time: "13:00:00" }
+      - choose:
+          - conditions: "{{ states('input_datetime.dripper_smart_check_time') in ['unknown','unavailable'] }}"
+            sequence:
+              - action: input_datetime.set_datetime
+                target: { entity_id: input_datetime.dripper_smart_check_time }
+                data: { time: "13:00:00" }
+    mode: single

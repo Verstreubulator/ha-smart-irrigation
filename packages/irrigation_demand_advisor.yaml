@@ -1,0 +1,138 @@
+# =============================================================================
+# Irrigation — VPD / WEATHER DEMAND ADVISOR
+# =============================================================================
+# WHAT THIS IS
+#   A single template sensor, `sensor.watering_advice`, that reads the weather
+#   signals that actually predict how thirsty your plants and soil are today —
+#   vapor-pressure deficit (VPD), the day's high temperature, humidity, and
+#   recent rain — and turns them into a plain-English recommendation:
+#
+#       "Water AM + PM"  ·  "Sunrise only"  ·  "Hold"
+#
+#   Those three verdicts map straight onto the lawn schedule modes, so the
+#   advisor is a readout that helps you choose a mode — it is NOT an actuator.
+#   It never opens a valve and never changes a mode on its own. Think of it as a
+#   dashboard "what would I do today?" chip you can glance at (or wire to mode
+#   selection later, if you want to close that loop yourself).
+#
+# WHY VPD (the evapotranspiration idea, briefly)
+#   VPD measures how much more moisture the air *could* hold — the "drying power"
+#   of the air. High VPD = thirsty air that pulls water out of leaves and soil
+#   faster (evapotranspiration), so the lawn dries sooner and wants water sooner.
+#   Low VPD (cool, humid, dewy) = slow drying, so you can often skip a top-up.
+#   VPD tracks real plant water demand better than temperature alone, which is
+#   why it leads this model. It is CALCULATED from temperature + humidity — see
+#   examples/vpd_sensor.yaml to build `sensor.outdoor_vpd` if you don't have one.
+#
+# ---------------------------------------------------------------------------
+# DEPENDS ON  (all four are placeholders you point at YOUR sensors)
+#   • sensor.outdoor_vpd            — VPD in kPa, from examples/vpd_sensor.yaml.
+#                                     (This advisor converts kPa → inHg
+#                                     internally, factor 0.2953, for the bands.)
+#   • sensor.YOUR_OUTDOOR_TEMPERATURE  — outdoor air temperature (°F).
+#   • sensor.YOUR_OUTDOOR_HUMIDITY     — outdoor relative humidity (%).
+#   • sensor.YOUR_RAIN_24H             — rain in the last 24 h (inches). Shown
+#                                        for context; not scored.
+#   • binary_sensor.irrigation_rain_delay — the shared rain-delay gate (ON =
+#                                     a delay is active). Provided by your
+#                                     adapter; when ON the verdict is "Hold".
+#
+#   No adapter script is called here — the advisor is pure read-only decision
+#   support. It works with any controller (or none).
+#
+# THE DEMAND MODEL  (points; higher = drier / thirstier)
+#   VPD (inHg):   ≤0.37 → 0  ·  ≤0.59 → 1  ·  ≤0.74 → 2  ·  >0.74 → 3
+#   Temp max (°F): <80  → 0  ·  <88   → 1  ·  <95   → 2  ·  ≥95   → 3
+#   Humidity:     <25 % → +1   (very dry air accelerates loss)
+#   demand label:  score ≤1 Low · ≤3 Moderate · ≤5 High · ≥6 Very high
+#
+# THE VERDICT  (maps onto the lawn schedule modes)
+#   Rain delay active  → "Hold"           (something is already holding water)
+#   score ≥ 4          → "Water AM + PM"   (use the Sunrise + Schedule combo)
+#   score 2–3          → "Sunrise only"    (one pre-sunrise cycle is enough)
+#   score < 2          → "Hold"            (cool/damp — skip an extra watering)
+#
+#   These thresholds and bands are what worked for our lawn and climate. Yours
+#   will differ — watch the value against how the grass actually behaves for a
+#   week or two and adjust the cut points to taste.
+#
+# INSTALL
+#   1. Build sensor.outdoor_vpd first (examples/vpd_sensor.yaml).
+#   2. Copy this file into  config/packages/  and edit the four YOUR_* / outdoor
+#      placeholders below to your real entities.
+#   3. Reload template entities (Developer Tools → YAML → Template entities) or
+#      restart. `sensor.watering_advice` appears with its attributes.
+#   4. Add it to a dashboard (an entity/markdown card reading `headline` and the
+#      discrete attributes works well; `color` gives you a chip color).
+#
+# NOTE ON UNITS: bands assume temperature in °F and rain in inches. If your
+# sensors are metric, either convert at the sensor or adjust the numeric cut
+# points below to °C / mm.
+# =============================================================================
+
+template:
+  - sensor:
+      - name: "Watering Advice"
+        unique_id: watering_advice
+        icon: mdi:sprinkler-variant
+        # State recomputes whenever any input changes (no explicit trigger).
+        state: >
+          {% set vpd_kpa = states('sensor.outdoor_vpd') | float(-1) %}
+          {% set vpd = vpd_kpa * 0.2953 %}
+          {% set tmax = states('sensor.YOUR_OUTDOOR_TEMPERATURE') | float(-99) %}
+          {% set hum = states('sensor.YOUR_OUTDOOR_HUMIDITY') | float(999) %}
+          {% set rain_delay = is_state('binary_sensor.irrigation_rain_delay','on') %}
+          {% set vpd_pts = 0 if vpd <= 0.37 else (1 if vpd <= 0.59 else (2 if vpd <= 0.74 else 3)) %}
+          {% set t_pts = 0 if tmax < 80 else (1 if tmax < 88 else (2 if tmax < 95 else 3)) %}
+          {% set h_pts = 1 if hum < 25 else 0 %}
+          {% set score = vpd_pts + t_pts + h_pts %}
+          {% if rain_delay %}Hold
+          {% elif score >= 4 %}Water AM + PM
+          {% elif score >= 2 %}Sunrise only
+          {% else %}Hold{% endif %}
+        attributes:
+          demand: >
+            {% set vpd = states('sensor.outdoor_vpd') | float(-1) * 0.2953 %}
+            {% set tmax = states('sensor.YOUR_OUTDOOR_TEMPERATURE') | float(-99) %}
+            {% set hum = states('sensor.YOUR_OUTDOOR_HUMIDITY') | float(999) %}
+            {% set vpd_pts = 0 if vpd <= 0.37 else (1 if vpd <= 0.59 else (2 if vpd <= 0.74 else 3)) %}
+            {% set t_pts = 0 if tmax < 80 else (1 if tmax < 88 else (2 if tmax < 95 else 3)) %}
+            {% set h_pts = 1 if hum < 25 else 0 %}
+            {% set score = vpd_pts + t_pts + h_pts %}
+            {{ 'Low' if score <= 1 else ('Moderate' if score <= 3 else ('High' if score <= 5 else 'Very high')) }}
+          # VPD reported both ways: kPa is the native unit from the VPD sensor;
+          # inHg is what the demand bands above use.
+          vpd_kpa: "{{ states('sensor.outdoor_vpd') | float(0) | round(2) }}"
+          vpd_inhg: "{{ (states('sensor.outdoor_vpd') | float(0) * 0.2953) | round(2) }}"
+          temp_max_f: "{{ states('sensor.YOUR_OUTDOOR_TEMPERATURE') | float(0) | round(1) }}"
+          humidity_pct: "{{ states('sensor.YOUR_OUTDOOR_HUMIDITY') | float(0) | round(0) }}"
+          rain_24h_in: "{{ states('sensor.YOUR_RAIN_24H') | float(0) | round(2) }}"
+          color: >
+            {% set vpd = states('sensor.outdoor_vpd') | float(-1) * 0.2953 %}
+            {% set tmax = states('sensor.YOUR_OUTDOOR_TEMPERATURE') | float(-99) %}
+            {% set hum = states('sensor.YOUR_OUTDOOR_HUMIDITY') | float(999) %}
+            {% set rain_delay = is_state('binary_sensor.irrigation_rain_delay','on') %}
+            {% set vpd_pts = 0 if vpd <= 0.37 else (1 if vpd <= 0.59 else (2 if vpd <= 0.74 else 3)) %}
+            {% set t_pts = 0 if tmax < 80 else (1 if tmax < 88 else (2 if tmax < 95 else 3)) %}
+            {% set h_pts = 1 if hum < 25 else 0 %}
+            {% set score = vpd_pts + t_pts + h_pts %}
+            {% if rain_delay %}#42A5F5
+            {% elif score >= 6 %}#C62828
+            {% elif score >= 4 %}#EF5350
+            {% elif score >= 2 %}#FBC02D
+            {% else %}#4CAF50{% endif %}
+          # One-line, human recommendation. The rest of the layout (if you build
+          # a card) can compose from the discrete attributes above.
+          headline: >
+            {% set vpd = states('sensor.outdoor_vpd') | float(-1) * 0.2953 %}
+            {% set tmax = states('sensor.YOUR_OUTDOOR_TEMPERATURE') | float(-99) %}
+            {% set hum = states('sensor.YOUR_OUTDOOR_HUMIDITY') | float(999) %}
+            {% set rain_delay = is_state('binary_sensor.irrigation_rain_delay','on') %}
+            {% set vpd_pts = 0 if vpd <= 0.37 else (1 if vpd <= 0.59 else (2 if vpd <= 0.74 else 3)) %}
+            {% set t_pts = 0 if tmax < 80 else (1 if tmax < 88 else (2 if tmax < 95 else 3)) %}
+            {% set h_pts = 1 if hum < 25 else 0 %}
+            {% set score = vpd_pts + t_pts + h_pts %}
+            {% if rain_delay %}A rain delay is active — something is already holding off watering. Re-check when it clears.
+            {% elif score >= 4 %}Hot, thirsty air today: one morning soak likely won't carry the lawn through the afternoon. Consider **Sunrise + Schedule** — water before sunrise and again in the evening.
+            {% elif score >= 2 %}One pre-sunrise cycle should hold the lawn today. Add an evening run only if it turns notably hotter or drier — set **Sunrise** mode.
+            {% else %}Cool/humid enough that the soil isn't drying fast — you can likely skip an extra watering today (**Hold**).{% endif %}

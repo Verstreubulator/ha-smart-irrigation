@@ -1,0 +1,537 @@
+# =============================================================================
+# IRRIGATION — MODES FRAMEWORK  (per-program scheduling mode + mutual exclusion)
+# =============================================================================
+# File: packages/irrigation_modes.yaml   ·   part of ha-smart-irrigation (MIT)
+#
+# WHAT THIS IS
+#   The routing layer of the decision stack. Each watering PROGRAM (here the two
+#   examples "lawn" and "dripper") independently picks HOW it is scheduled, from
+#   ONE single-source-of-truth selector, and this package guarantees that only
+#   ONE scheduler can drive a program at a time — so you never double-water.
+#
+#   It owns the three UNIVERSAL modes end-to-end:
+#     Schedule  — the Scheduler Component's day-of-week schedules drive the cycle
+#                 (their switches are forced ON in this mode, OFF in every other).
+#     Interval  — "water every N days" at a fixed time of day.
+#     Off       — nothing automatic; manual only.
+#   It also exposes the mode-aware `sensor.<prog>_next_run` readout.
+#
+#   Sunrise and Smart are TWO MORE modes provided by SEPARATE packages
+#   (irrigation_sunrise.yaml / irrigation_smart.yaml). This file lists them as
+#   options and references their entities DEFENSIVELY (safe defaults, and a
+#   "(needs … package)" note if that package isn't installed) — it never
+#   defines them. Install those packages to light those modes up; skip them and
+#   the selector simply parks on a mode that says it needs its package.
+#
+# DEPENDS ON
+#   * An ADAPTER (adapters/…): must provide the actuation hooks this layer calls
+#       - script.run_lawn_cycle      (runs the lawn program's zones)
+#       - script.run_dripper_cycle   (runs the dripper program's zones)
+#     Each hook MUST self-enforce the two gates (switch.irrigation_enabled off →
+#     abort; binary_sensor.irrigation_rain_delay on → abort) and stamp its own
+#     run bookkeeping. This layer NEVER calls a controller service directly.
+#   * OPTIONAL — the HACS Scheduler Component (nielsfaber/scheduler-component).
+#     Needed ONLY if you use "Schedule" mode: it's what creates the
+#     `switch.schedule_*` entities the sync/guard/next-run logic reads. Heartfelt
+#     thanks to Niels Faber and the Scheduler maintainers — the day-of-week UI is
+#     theirs, and it's excellent. Interval / Sunrise / Smart / Off do NOT need it;
+#     without it installed, every `switch.schedule_*` loop here is simply a no-op.
+#
+# INSTALL
+#   1. Install your adapter first (it must define run_lawn_cycle /
+#      run_dripper_cycle and the two gate entities).
+#   2. Drop this file in config/packages/ (packages must be enabled in
+#      configuration.yaml:  homeassistant:  packages: !include_dir_named packages ).
+#   3. (Optional) install irrigation_sunrise.yaml / irrigation_smart.yaml for
+#      those modes, and the Scheduler Component for Schedule mode.
+#   4. Restart Home Assistant (new helpers/automations), then set each program's
+#      mode from the selector.
+#
+# WHAT TO EDIT
+#   Nothing is house-specific here. To add your own programs, duplicate the
+#   "lawn"/"dripper" pattern (a selector, its interval helpers, its interval
+#   automation, its next-run sensor) and add matching hooks in your adapter.
+#
+# SHIPS SAFE
+#   Interval durations live in your adapter's zone runtimes; with those at 0 (the
+#   shipped default) nothing waters until you configure it. `initial:` is left off
+#   the interval helpers on purpose so they survive restarts.
+#
+# Gratitude: this decision layer stands on the Home Assistant community, the
+# nielsfaber/scheduler-component and vinteo/hass-opensprinkler maintainers, and
+# was genericized & documented with the help of Claude (Anthropic). Given away
+# freely, with no warranty — irrigation moves water and costs money, so please
+# test with the water OFF first and operate it responsibly. It works well for us;
+# it will still have rough edges for you. Adjust to taste.
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# INPUT HELPERS — Select (the single source of truth per program)
+# -----------------------------------------------------------------------------
+# Each program independently chooses its scheduling mode. Lawns and drippers are
+# fully independent — any combination is valid. Only ONE scheduler ever drives a
+# given program, enforced below by sprinkler_schedule_mode_sync + _guard.
+input_select:
+  lawn_schedule_mode:
+    name: Lawn Schedule Mode
+    options:
+      - Schedule            # Scheduler Component day-of-week schedules (switches ON)
+      - Sunrise             # finish-at-sunrise cycle   (needs irrigation_sunrise.yaml)
+      - Sunrise + Schedule  # sunrise + a second evening run (needs irrigation_sunrise.yaml)
+      - Interval            # water every N days at a fixed time
+      - Smart               # moisture-driven on demand  (needs irrigation_smart.yaml)
+      - "Off"               # manual only
+    icon: mdi:calendar-clock
+  dripper_schedule_mode:
+    name: Dripper Schedule Mode
+    options:
+      - Schedule            # Scheduler Component day-of-week schedules (switches ON)
+      - Interval            # water every N days at a fixed time
+      - Smart               # moisture-driven on demand  (needs irrigation_smart.yaml)
+      - "Off"               # manual only
+    icon: mdi:calendar-clock
+    # Drippers have no Sunrise option — a slow drip program has no reason to
+    # anchor to sunrise. Add it if your setup wants it.
+
+
+# -----------------------------------------------------------------------------
+# INPUT HELPERS — Interval mode (water every N days)
+# -----------------------------------------------------------------------------
+# Used only when the matching *_schedule_mode == 'Interval'.
+#   *_interval_days  = water every N days.
+#   *_schedule_time  = clock time of day the interval cycle fires (time only).
+#   *_last_watered   = date+time the interval cycle last ran; compared against
+#                      now() + interval_days to decide whether today is a day.
+# `initial:` omitted on the datetime helpers so they persist across restarts.
+input_number:
+  lawn_interval_days:
+    name: Lawn Watering Interval
+    min: 1
+    max: 14
+    step: 1
+    unit_of_measurement: "days"
+    icon: mdi:calendar-refresh
+    mode: slider
+  dripper_interval_days:
+    name: Dripper Watering Interval
+    min: 1
+    max: 14
+    step: 1
+    unit_of_measurement: "days"
+    icon: mdi:calendar-refresh
+    mode: slider
+
+input_datetime:
+  lawn_schedule_time:
+    name: Lawn Interval Start Time
+    has_date: false
+    has_time: true
+  dripper_schedule_time:
+    name: Dripper Interval Start Time
+    has_date: false
+    has_time: true
+  lawn_last_watered:
+    name: Lawn Interval Last Watered
+    has_date: true
+    has_time: true
+  dripper_last_watered:
+    name: Dripper Interval Last Watered
+    has_date: true
+    has_time: true
+
+
+# -----------------------------------------------------------------------------
+# TEMPLATE — mode-aware "next run" readout, per program
+# -----------------------------------------------------------------------------
+# sensor.<prog>_next_run tells you, in plain words, when the program will next
+# water automatically. Recomputed every minute and on every relevant change so
+# it follows a mode switch live.
+#
+#   Schedule -> earliest next_trigger among that program's enabled switch.schedule_*
+#   Interval -> next start-time on/after (last_watered + interval_days)
+#   Off      -> "No automatic runs (Off)"
+#   Smart    -> read from the Smart package's entities if installed; otherwise a
+#               "(needs Smart package)" note.
+#   Sunrise  -> delegated to the Sunrise package's own sensor.lawn_sunrise_next_run
+#               if installed; otherwise a "(needs Sunrise package)" note.
+#
+# Scheduler switches are matched DYNAMICALLY by their target script
+# (script.run_lawn_cycle vs script.run_dripper_cycle), so recreating a schedule
+# from the dashboard never breaks this wiring, and no switch is hardcoded.
+template:
+  # ------------------------- Dripper — next run ------------------------------
+  - trigger:
+      - platform: time_pattern
+        minutes: "/1"
+      - platform: homeassistant
+        event: start
+      - platform: state
+        entity_id:
+          - input_select.dripper_schedule_mode
+          - input_datetime.dripper_schedule_time
+          - input_number.dripper_interval_days
+          - input_datetime.dripper_last_watered
+    sensor:
+      - name: "Dripper Next Run"
+        unique_id: dripper_next_run
+        icon: mdi:clock-start
+        state: >
+          {% set mode = states('input_select.dripper_schedule_mode') %}
+          {% set nowts = as_timestamp(now()) %}
+          {% set ns = namespace(ts=0, est=false) %}
+          {% if mode == 'Schedule' %}
+            {% set t = namespace(times=[]) %}
+            {% for s in states.switch if s.entity_id.startswith('switch.schedule_') and s.state == 'on' %}
+              {% set acts = s.attributes.actions | default([]) %}
+              {% if acts | length > 0 and acts[0].service == 'script.run_dripper_cycle'
+                    and s.attributes.next_trigger is defined and s.attributes.next_trigger %}
+                {% set t.times = t.times + [as_timestamp(s.attributes.next_trigger)] %}
+              {% endif %}
+            {% endfor %}
+            {% if t.times | length > 0 %}{% set ns.ts = t.times | min %}{% endif %}
+          {% elif mode == 'Interval' %}
+            {% set st = states('input_datetime.dripper_schedule_time') %}
+            {% set iv = states('input_number.dripper_interval_days') | int(1) %}
+            {% set lw = states('input_datetime.dripper_last_watered') %}
+            {% if st not in ['unknown','unavailable',''] %}
+              {% set sp = st.split(':') %}
+              {% set lwdate = (as_datetime(lw) | as_local).date() if lw not in ['unknown','unavailable',''] else (now() - timedelta(days=999)).date() %}
+              {% set base = [lwdate + timedelta(days=iv), now().date()] | max %}
+              {% set cand = base.strftime('%Y-%m-%d') ~ ' ' ~ '%02d:%02d:00' | format(sp[0]|int, sp[1]|int) %}
+              {% set cts = as_timestamp(cand) %}
+              {% if cts < nowts %}{% set cts = cts + 86400 %}{% endif %}
+              {% set ns.ts = cts %}
+            {% endif %}
+          {% elif mode == 'Smart' %}
+            {# Smart lives in irrigation_smart.yaml. Read its entities defensively;
+               if the check-time helper is absent, the package isn't installed. #}
+            {% if states.input_datetime.dripper_smart_check_time is not none %}
+              {% set ct = states('input_datetime.dripper_smart_check_time') %}
+              {% if ct not in ['unknown','unavailable',''] %}
+                {% set cp = ct.split(':') %}
+                {% if is_state('input_boolean.dripper_smart_armed','on') %}
+                  {% set cand = now().strftime('%Y-%m-%d') ~ ' ' ~ '%02d:%02d:00' | format(cp[0]|int, cp[1]|int) %}
+                  {% set cts = as_timestamp(cand) %}
+                  {% if cts < nowts %}{% set cts = cts + 86400 %}{% endif %}
+                  {% set ns.ts = cts %}
+                {% else %}
+                  {% set cur = states('sensor.dripper_soil_moisture_min') | float(-1) %}
+                  {% set thr = states('input_number.dripper_water_below_threshold') | float(35) %}
+                  {% set rate = states('input_number.dripper_smart_dry_rate') | float(0) %}
+                  {% if cur >= 0 and rate > 0 %}
+                    {% set days = [ (cur - thr) / rate, 0 ] | max %}
+                    {% set targ = nowts + days * 86400 %}
+                    {% set tdate = (as_datetime(targ) | as_local).date() %}
+                    {% set cand = tdate.strftime('%Y-%m-%d') ~ ' ' ~ '%02d:%02d:00' | format(cp[0]|int, cp[1]|int) %}
+                    {% set cts = as_timestamp(cand) %}
+                    {% if cts < targ %}{% set cts = cts + 86400 %}{% endif %}
+                    {% set ns.ts = cts %}{% set ns.est = true %}
+                  {% endif %}
+                {% endif %}
+              {% endif %}
+            {% endif %}
+          {% endif %}
+          {% if ns.ts > 0 %}
+            {{ ns.ts | timestamp_custom('%a %b %-d, %-I:%M %p', true) }}{{ ' (est.)' if ns.est else '' }}
+          {% elif mode == 'Off' %}
+            No automatic runs (Off)
+          {% elif mode == 'Smart' %}
+            {% if states.input_datetime.dripper_smart_check_time is none %}
+              Smart mode (needs Smart package)
+            {% else %}
+              Estimating… (building history)
+            {% endif %}
+          {% else %}
+            —
+          {% endif %}
+        attributes:
+          estimated: >
+            {{ is_state('input_select.dripper_schedule_mode','Smart')
+               and not is_state('input_boolean.dripper_smart_armed','on') }}
+
+  # -------------------------- Lawn — next run --------------------------------
+  - trigger:
+      - platform: time_pattern
+        minutes: "/1"
+      - platform: homeassistant
+        event: start
+      - platform: state
+        entity_id:
+          - input_select.lawn_schedule_mode
+          - input_datetime.lawn_schedule_time
+          - input_number.lawn_interval_days
+          - input_datetime.lawn_last_watered
+    sensor:
+      - name: "Lawn Next Run"
+        unique_id: lawn_next_run
+        icon: mdi:clock-start
+        state: >
+          {% set mode = states('input_select.lawn_schedule_mode') %}
+          {% set nowts = as_timestamp(now()) %}
+          {% set ns = namespace(ts=0, est=false) %}
+          {% if mode == 'Schedule' %}
+            {% set t = namespace(times=[]) %}
+            {% for s in states.switch if s.entity_id.startswith('switch.schedule_') and s.state == 'on' %}
+              {% set acts = s.attributes.actions | default([]) %}
+              {% if acts | length > 0 and acts[0].service == 'script.run_lawn_cycle'
+                    and s.attributes.next_trigger is defined and s.attributes.next_trigger %}
+                {% set t.times = t.times + [as_timestamp(s.attributes.next_trigger)] %}
+              {% endif %}
+            {% endfor %}
+            {% if t.times | length > 0 %}{% set ns.ts = t.times | min %}{% endif %}
+          {% elif mode == 'Interval' %}
+            {% set st = states('input_datetime.lawn_schedule_time') %}
+            {% set iv = states('input_number.lawn_interval_days') | int(1) %}
+            {% set lw = states('input_datetime.lawn_last_watered') %}
+            {% if st not in ['unknown','unavailable',''] %}
+              {% set sp = st.split(':') %}
+              {% set lwdate = (as_datetime(lw) | as_local).date() if lw not in ['unknown','unavailable',''] else (now() - timedelta(days=999)).date() %}
+              {% set base = [lwdate + timedelta(days=iv), now().date()] | max %}
+              {% set cand = base.strftime('%Y-%m-%d') ~ ' ' ~ '%02d:%02d:00' | format(sp[0]|int, sp[1]|int) %}
+              {% set cts = as_timestamp(cand) %}
+              {% if cts < nowts %}{% set cts = cts + 86400 %}{% endif %}
+              {% set ns.ts = cts %}
+            {% endif %}
+          {% elif mode == 'Smart' %}
+            {% if states.input_datetime.lawn_smart_check_time is not none %}
+              {% set ct = states('input_datetime.lawn_smart_check_time') %}
+              {% if ct not in ['unknown','unavailable',''] %}
+                {% set cp = ct.split(':') %}
+                {% if is_state('input_boolean.lawn_smart_armed','on') %}
+                  {% set cand = now().strftime('%Y-%m-%d') ~ ' ' ~ '%02d:%02d:00' | format(cp[0]|int, cp[1]|int) %}
+                  {% set cts = as_timestamp(cand) %}
+                  {% if cts < nowts %}{% set cts = cts + 86400 %}{% endif %}
+                  {% set ns.ts = cts %}
+                {% else %}
+                  {% set cur = states('sensor.lawn_soil_moisture_min') | float(-1) %}
+                  {% set thr = states('input_number.lawn_water_below_threshold') | float(35) %}
+                  {% set rate = states('input_number.lawn_smart_dry_rate') | float(0) %}
+                  {% if cur >= 0 and rate > 0 %}
+                    {% set days = [ (cur - thr) / rate, 0 ] | max %}
+                    {% set targ = nowts + days * 86400 %}
+                    {% set tdate = (as_datetime(targ) | as_local).date() %}
+                    {% set cand = tdate.strftime('%Y-%m-%d') ~ ' ' ~ '%02d:%02d:00' | format(cp[0]|int, cp[1]|int) %}
+                    {% set cts = as_timestamp(cand) %}
+                    {% if cts < targ %}{% set cts = cts + 86400 %}{% endif %}
+                    {% set ns.ts = cts %}{% set ns.est = true %}
+                  {% endif %}
+                {% endif %}
+              {% endif %}
+            {% endif %}
+          {% endif %}
+          {% if ns.ts > 0 %}
+            {{ ns.ts | timestamp_custom('%a %b %-d, %-I:%M %p', true) }}{{ ' (est.)' if ns.est else '' }}
+          {% elif mode == 'Off' %}
+            No automatic runs (Off)
+          {% elif mode in ['Sunrise', 'Sunrise + Schedule'] %}
+            {# Sunrise math (finish-at-sunrise offset = total cycle length) is
+               adapter-coupled, so the Sunrise package owns it and publishes
+               sensor.lawn_sunrise_next_run. Surface it here when present. #}
+            {% set sr = states('sensor.lawn_sunrise_next_run') %}
+            {% if states.sensor.lawn_sunrise_next_run is not none and sr not in ['unknown','unavailable',''] %}
+              {{ sr }}
+            {% else %}
+              Sunrise mode (needs Sunrise package)
+            {% endif %}
+          {% elif mode == 'Smart' %}
+            {% if states.input_datetime.lawn_smart_check_time is none %}
+              Smart mode (needs Smart package)
+            {% else %}
+              Estimating… (building history)
+            {% endif %}
+          {% else %}
+            —
+          {% endif %}
+        attributes:
+          estimated: >
+            {{ is_state('input_select.lawn_schedule_mode','Smart')
+               and not is_state('input_boolean.lawn_smart_armed','on') }}
+
+
+# -----------------------------------------------------------------------------
+# AUTOMATIONS
+# -----------------------------------------------------------------------------
+automation:
+  # ===========================================================================
+  # INTERVAL MODE — "water every N days"
+  # ===========================================================================
+  # Fires daily at input_datetime.<prog>_schedule_time. Runs the cycle only when
+  # the program is in Interval mode AND at least <prog>_interval_days have elapsed
+  # since <prog>_last_watered, then stamps last_watered. The adapter's cycle
+  # script still enforces the enabled / rain-delay gates, so they're not
+  # duplicated here.
+  - id: lawn_interval_watering
+    alias: Lawn — Interval Watering
+    description: Runs the lawn cycle every N days when Lawn Schedule Mode is Interval.
+    triggers:
+      - trigger: time
+        at: input_datetime.lawn_schedule_time
+    conditions:
+      - condition: state
+        entity_id: input_select.lawn_schedule_mode
+        state: Interval
+      - condition: template
+        value_template: >-
+          {% set lw = states('input_datetime.lawn_last_watered') %}
+          {% if lw in ['unknown', 'unavailable', 'None', ''] %}
+            true
+          {% else %}
+            {{ (now().date() - as_datetime(lw).date()).days
+               >= (states('input_number.lawn_interval_days') | int(1)) }}
+          {% endif %}
+    actions:
+      - action: script.run_lawn_cycle
+        data: {}
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.lawn_last_watered
+        data: { datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}" }
+    mode: single
+
+  - id: dripper_interval_watering
+    alias: Dripper — Interval Watering
+    description: Runs the dripper cycle every N days when Dripper Schedule Mode is Interval.
+    triggers:
+      - trigger: time
+        at: input_datetime.dripper_schedule_time
+    conditions:
+      - condition: state
+        entity_id: input_select.dripper_schedule_mode
+        state: Interval
+      - condition: template
+        value_template: >-
+          {% set lw = states('input_datetime.dripper_last_watered') %}
+          {% if lw in ['unknown', 'unavailable', 'None', ''] %}
+            true
+          {% else %}
+            {{ (now().date() - as_datetime(lw).date()).days
+               >= (states('input_number.dripper_interval_days') | int(1)) }}
+          {% endif %}
+    actions:
+      - action: script.run_dripper_cycle
+        data: {}
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.dripper_last_watered
+        data: { datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}" }
+    mode: single
+
+  # ===========================================================================
+  # MUTUAL EXCLUSION — the whole point of this package (no double-watering)
+  # ===========================================================================
+  # Every program is driven by exactly one scheduler at a time. The interval and
+  # smart automations are self-gated on their mode; Schedule mode is driven by
+  # the Scheduler Component's switches, which these two automations keep in lock-
+  # step with the selector:
+  #
+  #   sprinkler_schedule_mode_sync  — on any mode change (and at HA start), turn
+  #     each program's Scheduler switches ON iff its mode is 'Schedule', OFF for
+  #     every other mode; and clear a stale Smart "armed" flag when a program
+  #     leaves Smart. This is the primary enforcer.
+  #   sprinkler_schedule_guard      — a per-minute safety net that turns OFF any
+  #     Scheduler switch someone re-enabled by hand for a program NOT in Schedule
+  #     mode. (Schedule-mode programs are left to the sync automation.)
+  #
+  # Both discover the relevant switches DYNAMICALLY by matching
+  # actions[0].service to script.run_lawn_cycle / script.run_dripper_cycle — no
+  # switch entity_id is hardcoded, so rebuilding schedules never breaks this.
+  # With the Scheduler Component not installed, every loop is simply empty.
+
+  - id: sprinkler_schedule_mode_sync
+    alias: Sprinkler — Schedule Mode Sync
+    description: Force Scheduler switches ON for Schedule-mode programs and OFF for every other mode; clear stale Smart-armed flags.
+    triggers:
+      - trigger: state
+        entity_id:
+          - input_select.lawn_schedule_mode
+          - input_select.dripper_schedule_mode
+      - trigger: homeassistant
+        event: start
+    actions:
+      - variables:
+          lawn_switches: >-
+            {% set ns = namespace(items=[]) %}
+            {% for s in states.switch if s.entity_id.startswith('switch.schedule_') %}
+              {% set acts = s.attributes.actions | default([]) %}
+              {% if acts | length > 0 and acts[0].service == 'script.run_lawn_cycle' %}
+                {% set ns.items = ns.items + [s.entity_id] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.items }}
+          dripper_switches: >-
+            {% set ns = namespace(items=[]) %}
+            {% for s in states.switch if s.entity_id.startswith('switch.schedule_') %}
+              {% set acts = s.attributes.actions | default([]) %}
+              {% if acts | length > 0 and acts[0].service == 'script.run_dripper_cycle' %}
+                {% set ns.items = ns.items + [s.entity_id] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.items }}
+          lawn_mode: "{{ states('input_select.lawn_schedule_mode') }}"
+          dripper_mode: "{{ states('input_select.dripper_schedule_mode') }}"
+      - repeat:
+          for_each: "{{ lawn_switches }}"
+          sequence:
+            - action: "switch.turn_{{ 'on' if lawn_mode == 'Schedule' else 'off' }}"
+              target:
+                entity_id: "{{ repeat.item }}"
+      - repeat:
+          for_each: "{{ dripper_switches }}"
+          sequence:
+            - action: "switch.turn_{{ 'on' if dripper_mode == 'Schedule' else 'off' }}"
+              target:
+                entity_id: "{{ repeat.item }}"
+      # Leaving Smart clears any pending (armed) watering so it can't fire after
+      # the mode changed. Guarded on the flag EXISTING so this is a no-op when the
+      # Smart package isn't installed.
+      - if:
+          - condition: template
+            value_template: >-
+              {{ lawn_mode != 'Smart'
+                 and states.input_boolean.lawn_smart_armed is not none }}
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.lawn_smart_armed
+      - if:
+          - condition: template
+            value_template: >-
+              {{ dripper_mode != 'Smart'
+                 and states.input_boolean.dripper_smart_armed is not none }}
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.dripper_smart_armed
+    mode: queued
+
+  - id: sprinkler_schedule_guard
+    alias: Sprinkler — Schedule Guard
+    description: Force OFF any Scheduler switch whose program is not in Schedule mode (catches manual re-enables).
+    triggers:
+      - trigger: time_pattern
+        minutes: "*"
+    actions:
+      - variables:
+          stray_switches: >-
+            {% set ns = namespace(items=[]) %}
+            {% set lawn_sch = states('input_select.lawn_schedule_mode') == 'Schedule' %}
+            {% set drip_sch = states('input_select.dripper_schedule_mode') == 'Schedule' %}
+            {% for s in states.switch if s.entity_id.startswith('switch.schedule_') and s.state == 'on' %}
+              {% set acts = s.attributes.actions | default([]) %}
+              {% if acts | length > 0 %}
+                {% set svc = acts[0].service %}
+                {% if (svc == 'script.run_lawn_cycle' and not lawn_sch)
+                   or (svc == 'script.run_dripper_cycle' and not drip_sch) %}
+                  {% set ns.items = ns.items + [s.entity_id] %}
+                {% endif %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.items }}
+      - repeat:
+          for_each: "{{ stray_switches }}"
+          sequence:
+            - action: switch.turn_off
+              target:
+                entity_id: "{{ repeat.item }}"
+    mode: single

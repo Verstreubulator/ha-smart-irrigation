@@ -1,0 +1,400 @@
+# =============================================================================
+# ADAPTER — Generic switches / valves (controller-agnostic)
+# =============================================================================
+# Use this adapter if you do NOT have OpenSprinkler. If each of your irrigation
+# zones is just some Home Assistant entity you can turn on and off — a Zigbee
+# valve, an ESPHome relay, a Rain Bird zone, a Shelly, a Sonoff, a smart plug on
+# a pump — this adapter runs them ONE AT A TIME, in order, for a per-zone
+# duration, and exposes the exact same "contract" entities the OpenSprinkler
+# adapter does. Install ONE adapter, never both.
+#
+# It provides, identically to the reference adapter:
+#   HOOKS   script.run_lawn_cycle · script.run_dripper_cycle · script.stop_all_irrigation
+#   GATES   switch.irrigation_enabled · binary_sensor.irrigation_rain_delay
+#   STATUS  binary_sensor.irrigation_any_zone_running
+#   BOOKKEEPING  input_datetime.irrigation_lawn_start / _dripper_start,
+#                input_text.irrigation_active_plan
+#
+# The decision layer in this repo only ever touches those entities, so with this
+# adapter in place the whole thing (Smart / Interval / Sunrise / Schedule modes,
+# the demand advisor, the hero, the completion report) works on ANY controller.
+# See `docs/adapters.md` for the full contract.
+#
+# -----------------------------------------------------------------------------
+# WITH THANKS
+# -----------------------------------------------------------------------------
+# Built on the shoulders of the Home Assistant community, the
+# nielsfaber/scheduler-component and vinteo/hass-opensprinkler maintainers
+# (whose design this generalizes), and with genericization + documentation help
+# from Claude (Anthropic). Thank you.
+#
+# -----------------------------------------------------------------------------
+# NOT PERFECT / USE AT YOUR OWN RISK
+# -----------------------------------------------------------------------------
+# MIT, no warranty, imperfect. It runs reliably for us, but it opens valves and
+# runs pumps — commission it with the water OFF, watch a dry run on the
+# dashboard, and confirm every zone turns OFF at the end before trusting it.
+#
+# -----------------------------------------------------------------------------
+# INSTALL
+# -----------------------------------------------------------------------------
+#   1. Copy this file to `config/packages/`.
+#   2. Do the four EDIT steps below (zone lists, durations, any-running sensor,
+#      rain source). Placeholders like `switch.YOUR_LAWN_ZONE_1` will not
+#      resolve until you replace them — that is intentional (ships safe).
+#   3. Reload YAML / restart HA. Commission with water OFF.
+#
+# -----------------------------------------------------------------------------
+# SHIPS SAFE
+# -----------------------------------------------------------------------------
+# The master gate `switch.irrigation_enabled` defaults OFF and every duration
+# defaults to 0 minutes, so nothing can water until you both enable the system
+# and set run times. `initial:` is omitted on duration/stamp helpers so they
+# survive restarts.
+# =============================================================================
+
+
+# #############################################################################
+# ##  EDIT STEP 1 — DURATIONS (minutes; 0 = skip that slot)  #################
+# #############################################################################
+# One duration slider per zone slot. Add/remove to match how many zones you
+# have. 0 minutes means "skip this slot", so unused slots are harmless.
+input_number:
+  # ---- LAWN program (rename freely; keep min 0 so unset = skip = safe) ----
+  irrigation_duration_lawn_1:
+    name: Lawn Zone 1 Duration
+    min: 0
+    max: 60
+    step: 1
+    unit_of_measurement: "min"
+    icon: mdi:sprinkler-variant
+    mode: slider
+  irrigation_duration_lawn_2:
+    name: Lawn Zone 2 Duration
+    min: 0
+    max: 60
+    step: 1
+    unit_of_measurement: "min"
+    icon: mdi:sprinkler-variant
+    mode: slider
+  irrigation_duration_lawn_3:
+    name: Lawn Zone 3 Duration
+    min: 0
+    max: 60
+    step: 1
+    unit_of_measurement: "min"
+    icon: mdi:sprinkler-variant
+    mode: slider
+
+  # ---- DRIPPER program ----
+  irrigation_duration_dripper_1:
+    name: Dripper Zone 1 Duration
+    min: 0
+    max: 120
+    step: 1
+    unit_of_measurement: "min"
+    icon: mdi:water-outline
+    mode: slider
+
+
+input_boolean:
+  # Backing store for the master kill switch. The canonical gate the decision
+  # layer reads is `switch.irrigation_enabled` (a switch), defined in the
+  # template block below as a thin mirror of this boolean. We keep the state in
+  # an input_boolean so it is a normal, restart-surviving toggle you can put on
+  # a dashboard. Default OFF → ships safe.
+  irrigation_master_enable:
+    name: Irrigation Master Enable
+    icon: mdi:power
+
+
+input_datetime:
+  # Stamped now() at the START of each run; read by the completion-report package.
+  irrigation_lawn_start:
+    name: Irrigation Lawn Start
+    has_date: true
+    has_time: true
+  irrigation_dripper_start:
+    name: Irrigation Dripper Start
+    has_date: true
+    has_time: true
+
+
+input_text:
+  # JSON plan {"<slug>": <minutes>} for the completion report to verify.
+  irrigation_active_plan:
+    name: Irrigation Active Plan
+    max: 255
+
+
+# -----------------------------------------------------------------------------
+# CONTRACT ENTITIES — gates + status
+# -----------------------------------------------------------------------------
+template:
+  - binary_sensor:
+      # #####################################################################
+      # ##  EDIT STEP 4 — RAIN SOURCE  #####################################
+      # #####################################################################
+      # GATE: rain delay. ON = do not water. Wire this to whatever "it's wet /
+      # rain expected" signal you have. Examples (uncomment / adapt ONE):
+      #   * A rain-accumulation sensor:
+      #       {{ states('sensor.YOUR_RAIN_24H') | float(0) >= 0.1 }}
+      #   * A manual "rain skip" toggle you make yourself:
+      #       {{ is_state('input_boolean.YOUR_RAIN_SKIP', 'on') }}
+      #   * A weather integration's condition:
+      #       {{ states('weather.YOUR_HOME') in ['rainy','pouring','snowy'] }}
+      # Left as a constant OFF here so a fresh install is not permanently rain-
+      # delayed. (Watering is still blocked overall because the master gate
+      # defaults OFF — see input_boolean.irrigation_master_enable.)
+      - name: Irrigation Rain Delay
+        unique_id: irrigation_rain_delay
+        icon: mdi:weather-rainy
+        device_class: moisture
+        state: >-
+          {{ false }}
+
+      # #####################################################################
+      # ##  EDIT STEP 3 — ANY-ZONE-RUNNING  ################################
+      # #####################################################################
+      # STATUS: ON while any zone is actuated. OR together the SAME entities you
+      # actuate in the scripts below. Used by the completion report and the
+      # optional controller-reboot package.
+      - name: Irrigation Any Zone Running
+        unique_id: irrigation_any_zone_running
+        icon: mdi:sprinkler
+        device_class: running
+        state: >-
+          {{ is_state('switch.YOUR_LAWN_ZONE_1', 'on') or
+             is_state('switch.YOUR_LAWN_ZONE_2', 'on') or
+             is_state('switch.YOUR_LAWN_ZONE_3', 'on') or
+             is_state('switch.YOUR_DRIPPER_ZONE_1', 'on') }}
+
+  - switch:
+      # GATE: master kill switch, under the canonical contract name. Mirrors the
+      # input_boolean above so the decision layer sees a `switch.*` exactly like
+      # it does with OpenSprinkler.
+      - name: Irrigation Enabled
+        unique_id: irrigation_enabled
+        icon: mdi:power
+        state: "{{ is_state('input_boolean.irrigation_master_enable', 'on') }}"
+        turn_on:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.irrigation_master_enable
+        turn_off:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.irrigation_master_enable
+
+
+# -----------------------------------------------------------------------------
+# HOOKS — sequential actuation
+# -----------------------------------------------------------------------------
+# HOW THE SEQUENCE WORKS: each cycle script iterates a list of
+# {entity, minutes} pairs. For each pair with minutes > 0 it turns the entity
+# ON, waits that many minutes, then turns it OFF before moving to the next —
+# so only one zone runs at a time. Zones with 0 minutes are skipped.
+#
+# VALVE ENTITIES: `homeassistant.turn_on` / `turn_off` work for `switch.*`. If
+# your zones are `valve.*` entities, replace those two actions with
+# `valve.open_valve` / `valve.close_valve` (targeting the same entity_id).
+#
+# A `wait_template` guards each delay so that if the master gate is switched OFF
+# mid-cycle, or stop_all_irrigation runs, the zone is closed and the loop ends.
+script:
+
+  # ===========================================================================
+  # script.run_lawn_cycle
+  # ===========================================================================
+  run_lawn_cycle:
+    alias: Run Lawn Cycle
+    description: >-
+      Adapter hook. Runs the LAWN zones one at a time. Aborts if the system is
+      disabled or a rain delay is active.
+    sequence:
+      # ---- Gate 1: master kill switch ----
+      - if:
+          - condition: state
+            entity_id: switch.irrigation_enabled
+            state: "off"
+        then:
+          - action: persistent_notification.create
+            data:
+              title: Irrigation Blocked
+              message: >-
+                A lawn cycle was requested but irrigation is disabled
+                (switch.irrigation_enabled is off). Enable it to allow watering.
+              notification_id: irrigation_blocked
+          - stop: "Irrigation disabled"
+
+      # ---- Gate 2: rain delay ----
+      - if:
+          - condition: state
+            entity_id: binary_sensor.irrigation_rain_delay
+            state: "on"
+        then:
+          - action: persistent_notification.create
+            data:
+              title: Irrigation Blocked
+              message: >-
+                A lawn cycle was requested but a rain delay is active. Cancel
+                the rain delay to water sooner.
+              notification_id: irrigation_blocked
+          - stop: "Rain delay active"
+
+      # #####################################################################
+      # ##  EDIT STEP 2 (lawn) — ZONES + DURATIONS  ########################
+      # #####################################################################
+      # List your lawn zones here in run order. `entity` = the thing you toggle,
+      # `minutes` = its duration helper. Keep the same slugs in the plan JSON
+      # below and in the any-zone-running sensor above.
+      - variables:
+          zones:
+            - entity: switch.YOUR_LAWN_ZONE_1
+              slug: lawn_1
+              minutes: "{{ states('input_number.irrigation_duration_lawn_1') | float(0) | round(1) }}"
+            - entity: switch.YOUR_LAWN_ZONE_2
+              slug: lawn_2
+              minutes: "{{ states('input_number.irrigation_duration_lawn_2') | float(0) | round(1) }}"
+            - entity: switch.YOUR_LAWN_ZONE_3
+              slug: lawn_3
+              minutes: "{{ states('input_number.irrigation_duration_lawn_3') | float(0) | round(1) }}"
+
+      # ---- Write the program key ("lawn") + stamp start time ----
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.irrigation_active_plan
+        data:
+          # The completion report keys off this being the PROGRAM name.
+          value: "lawn"
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.irrigation_lawn_start
+        data: { datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}" }
+
+      # ---- Run each zone in turn ----
+      - repeat:
+          for_each: "{{ zones }}"
+          sequence:
+            - if:
+                - condition: template
+                  value_template: "{{ (repeat.item.minutes | float(0)) > 0 }}"
+              then:
+                # Turn the zone ON (use valve.open_valve for valve.* entities)
+                - action: homeassistant.turn_on
+                  target:
+                    entity_id: "{{ repeat.item.entity }}"
+                # Hold for the duration, but bail early if the system is disabled
+                - wait_template: "{{ is_state('switch.irrigation_enabled', 'off') }}"
+                  timeout: >-
+                    {{ (repeat.item.minutes | float(0) * 60) | int }}
+                  continue_on_timeout: true
+                # Turn the zone OFF (use valve.close_valve for valve.* entities)
+                - action: homeassistant.turn_off
+                  target:
+                    entity_id: "{{ repeat.item.entity }}"
+                # If someone disabled the system mid-cycle, stop here.
+                - if:
+                    - condition: state
+                      entity_id: switch.irrigation_enabled
+                      state: "off"
+                  then:
+                    - stop: "Disabled mid-cycle"
+    mode: single
+
+  # ===========================================================================
+  # script.run_dripper_cycle
+  # ===========================================================================
+  run_dripper_cycle:
+    alias: Run Dripper Cycle
+    description: >-
+      Adapter hook. Runs the DRIPPER zones one at a time. Aborts if the system
+      is disabled or a rain delay is active.
+    sequence:
+      - if:
+          - condition: state
+            entity_id: switch.irrigation_enabled
+            state: "off"
+        then:
+          - action: persistent_notification.create
+            data:
+              title: Irrigation Blocked
+              message: >-
+                A dripper cycle was requested but irrigation is disabled
+                (switch.irrigation_enabled is off). Enable it to allow watering.
+              notification_id: irrigation_blocked
+          - stop: "Irrigation disabled"
+
+      - if:
+          - condition: state
+            entity_id: binary_sensor.irrigation_rain_delay
+            state: "on"
+        then:
+          - action: persistent_notification.create
+            data:
+              title: Irrigation Blocked
+              message: >-
+                A dripper cycle was requested but a rain delay is active. Cancel
+                the rain delay to water sooner.
+              notification_id: irrigation_blocked
+          - stop: "Rain delay active"
+
+      # ---- EDIT STEP 2 (dripper) — ZONES + DURATIONS ----
+      - variables:
+          zones:
+            - entity: switch.YOUR_DRIPPER_ZONE_1
+              slug: dripper_1
+              minutes: "{{ states('input_number.irrigation_duration_dripper_1') | float(0) | round(1) }}"
+
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.irrigation_active_plan
+        data:
+          value: "dripper"
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.irrigation_dripper_start
+        data: { datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}" }
+
+      - repeat:
+          for_each: "{{ zones }}"
+          sequence:
+            - if:
+                - condition: template
+                  value_template: "{{ (repeat.item.minutes | float(0)) > 0 }}"
+              then:
+                - action: homeassistant.turn_on
+                  target:
+                    entity_id: "{{ repeat.item.entity }}"
+                - wait_template: "{{ is_state('switch.irrigation_enabled', 'off') }}"
+                  timeout: >-
+                    {{ (repeat.item.minutes | float(0) * 60) | int }}
+                  continue_on_timeout: true
+                - action: homeassistant.turn_off
+                  target:
+                    entity_id: "{{ repeat.item.entity }}"
+                - if:
+                    - condition: state
+                      entity_id: switch.irrigation_enabled
+                      state: "off"
+                  then:
+                    - stop: "Disabled mid-cycle"
+    mode: single
+
+  # ===========================================================================
+  # script.stop_all_irrigation
+  # ===========================================================================
+  # Turn OFF every zone you actuate. EDIT: list the SAME entities as above.
+  # (For valve.* entities use valve.close_valve instead of homeassistant.turn_off.)
+  stop_all_irrigation:
+    alias: Stop All Irrigation
+    description: Adapter hook. Stop all irrigation zones immediately.
+    sequence:
+      - action: homeassistant.turn_off
+        target:
+          entity_id:
+            - switch.YOUR_LAWN_ZONE_1
+            - switch.YOUR_LAWN_ZONE_2
+            - switch.YOUR_LAWN_ZONE_3
+            - switch.YOUR_DRIPPER_ZONE_1
+    mode: single

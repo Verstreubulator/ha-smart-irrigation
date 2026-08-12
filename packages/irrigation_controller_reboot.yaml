@@ -1,0 +1,94 @@
+# =============================================================================
+# OPTIONAL — Controller power-cycle (OpenSprinkler 3.x reliability workaround)
+# =============================================================================
+# WHAT THIS IS
+# A small, self-contained package that power-cycles the irrigation controller
+# on a schedule by toggling a smart plug on its power supply: off → wait ~15s →
+# on. It is GATED so it never cuts power while a zone is running.
+#
+# WHY (in our experience — humble, hardware-specific)
+# The OpenSprinkler 3.x controller we run is ESP8266-based, and in our setup it
+# tends to freeze roughly once a day: it stops responding to the API until it is
+# power-cycled. We have not found a firmware fix; a smart plug that reboots it in
+# the small hours has, for us, made it reliable. Your mileage may vary. This is
+# OpenSprinkler-3.x-specific — most other controllers do not need it, so it is
+# OPTIONAL and ships DISABLED.
+#
+# DEPENDS ON
+#   * An adapter (from `adapters/`) providing
+#     `binary_sensor.irrigation_any_zone_running`.
+#   * A smart plug on the controller's power supply, as a HA switch. Replace the
+#     placeholder `switch.YOUR_CONTROLLER_PLUG` below.
+#
+# INSTALL
+#   1. Copy to `config/packages/`.
+#   2. Replace `switch.YOUR_CONTROLLER_PLUG` with your real plug (two places:
+#      the automation actions).
+#   3. Reload YAML / restart HA.
+#   4. When you are confident, turn ON
+#      `input_boolean.irrigation_controller_reboot_enabled` from the dashboard.
+#
+# SHIPS SAFE
+#   * Master toggle `input_boolean.irrigation_controller_reboot_enabled` defaults
+#     OFF → the automation does nothing until you opt in.
+#   * The plug is a placeholder that will not resolve until you set it.
+#   * Hard-guarded: aborts if any zone is running, and re-checks immediately
+#     before cutting power.
+#
+# SAFETY NOTE
+# Rebooting the controller mid-cycle would strand a valve open (or a pump on)
+# for the controller's boot time. That is why we run this at a quiet hour AND
+# gate on `binary_sensor.irrigation_any_zone_running`. Do not point this at a
+# plug that also powers a pump or a normally-open valve without thinking it
+# through.
+# =============================================================================
+
+input_boolean:
+  # Master opt-in. Default OFF (input_boolean defaults to off) → ships safe.
+  irrigation_controller_reboot_enabled:
+    name: Irrigation Controller Reboot Enabled
+    icon: mdi:restart-alert
+
+
+automation:
+  # ---------------------------------------------------------------------------
+  # Scheduled controller power-cycle
+  # ---------------------------------------------------------------------------
+  # Default time: 03:30 (a quiet hour, well outside typical watering windows).
+  # Change the `at:` below to suit your schedule.
+  - id: irrigation_controller_scheduled_reboot
+    alias: Irrigation Controller Scheduled Reboot
+    description: >-
+      Power-cycles the controller's smart plug (off → 15s → on) at a quiet hour,
+      only if enabled and no zone is running. OpenSprinkler-3.x reliability aid.
+    triggers:
+      - trigger: time
+        at: "03:30:00"
+    conditions:
+      # Opt-in master toggle must be ON.
+      - condition: state
+        entity_id: input_boolean.irrigation_controller_reboot_enabled
+        state: "on"
+      # Never reboot while a zone is running.
+      - condition: state
+        entity_id: binary_sensor.irrigation_any_zone_running
+        state: "off"
+    actions:
+      # Final belt-and-braces guard: re-check right before cutting power, in
+      # case a cycle started between the trigger and now.
+      - if:
+          - condition: state
+            entity_id: binary_sensor.irrigation_any_zone_running
+            state: "on"
+        then:
+          - stop: "A zone started — skipping reboot"
+
+      # ---- Power-cycle: off → wait 15s → on ----
+      - action: switch.turn_off
+        target:
+          entity_id: switch.YOUR_CONTROLLER_PLUG
+      - delay: "00:00:15"
+      - action: switch.turn_on
+        target:
+          entity_id: switch.YOUR_CONTROLLER_PLUG
+    mode: single
